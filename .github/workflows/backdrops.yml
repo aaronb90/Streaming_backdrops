@@ -5,11 +5,15 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: backdrops
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -22,4 +26,12 @@ jobs:
           git config user.name github-actions
           git config user.email github-actions@github.com
           git add -A backdrops || exit 0
-          git diff --cached --quiet || (git commit -m "update backdrops" && git push)
+          git diff --cached --quiet && exit 0
+          # vorige update overschrijven, anders groeit de repo elke dag flink
+          if [ "$(git log -1 --format=%s)" = "update backdrops" ]; then
+            git commit --amend --reset-author -m "update backdrops"
+            git push --force-with-lease
+          else
+            git commit -m "update backdrops"
+            git push
+          fi
