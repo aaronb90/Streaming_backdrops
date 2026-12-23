@@ -286,36 +286,77 @@ LISTS = {
     "decade-1950s-ouder": years(None, 1959),
 }
 
-# ---------- awards (winnaars volgens Wikidata, geen key nodig) ----------
-AWARDS = {
-    "award-oscars": "^Academy Award for",
-    "award-emmys": "Emmy Award",
-    "award-golden-globes": "^Golden Globe",
-    "award-bafta": "^BAFTA",
-    "award-cannes": "Palme d'Or|Cannes Film Festival",
-    "award-venice": "^(Golden Lion|Silver Lion|Volpi Cup)",
-}
+# ---------- awards: vaste winnaarslijsten (hoofdprijzen), nieuwste eerst ----------
+# Formaat "Titel:jaar". Nieuwe winnaar? Zet hem vooraan in de lijst.
+OSCARS = """One Battle After Another:2025;Anora:2024;Oppenheimer:2023;Everything Everywhere All at Once:2022;CODA:2021;
+Nomadland:2020;Parasite:2019;Green Book:2018;The Shape of Water:2017;Moonlight:2016;Spotlight:2015;Birdman:2014;
+12 Years a Slave:2013;Argo:2012;The Artist:2011;The King's Speech:2010;The Hurt Locker:2008;Slumdog Millionaire:2008;
+No Country for Old Men:2007;The Departed:2006;Crash:2005;Million Dollar Baby:2004;
+The Lord of the Rings: The Return of the King:2003;Chicago:2002;A Beautiful Mind:2001;Gladiator:2000;American Beauty:1999;
+Shakespeare in Love:1998;Titanic:1997;The English Patient:1996;Braveheart:1995;Forrest Gump:1994;Schindler's List:1993;
+Unforgiven:1992;The Silence of the Lambs:1991;Dances with Wolves:1990;Rain Man:1988;Platoon:1986;Amadeus:1984;
+The Godfather Part II:1974;The Godfather:1972;Casablanca:1942"""
 
-def award(pattern):
-    query = """SELECT DISTINCT ?m ?t ?s WHERE {
-      ?a wdt:P31/wdt:P279* wd:Q618779; rdfs:label ?l.
-      FILTER(LANG(?l) = "en" && REGEX(?l, "%s"))
-      ?i wdt:P166 ?a; wikibase:sitelinks ?s.
-      OPTIONAL { ?i wdt:P4947 ?m } OPTIONAL { ?i wdt:P4983 ?t }
-      FILTER(BOUND(?m) || BOUND(?t))
-    } ORDER BY DESC(?s) LIMIT 90""" % pattern
-    rows = fetch("https://query.wikidata.org/sparql",
-                 params={"query": query, "format": "json"},
-                 headers={"User-Agent": "nuvio-backdrops (GitHub Actions)"}).json()
-    items = []
-    for row in rows["results"]["bindings"]:
-        kind, col = ("movie", "m") if "m" in row else ("tv", "t")
-        try:
-            items.append((kind, get(f"/{kind}/{row[col]['value']}")))
-        except requests.HTTPError:
-            pass
-    items.sort(key=lambda k: -(k[1].get("vote_average", 0) if k[1].get("vote_count", 0) > 50 else 0))
-    return combine([items])
+EMMYS = """The Pitt:2025;The Studio:2025;Adolescence:2025;Shogun:2024;Hacks:2021;Baby Reindeer:2024;Succession:2018;
+The Bear:2022;Beef:2023;Ted Lasso:2020;The White Lotus:2021;The Crown:2016;The Queen's Gambit:2020;Schitt's Creek:2015;
+Watchmen:2019;Game of Thrones:2011;Fleabag:2016;Chernobyl:2019;The Marvelous Mrs. Maisel:2017;
+The Handmaid's Tale:2017;Veep:2012;Big Little Lies:2017;American Crime Story:2016;Olive Kitteridge:2014;
+Breaking Bad:2008;Modern Family:2009;Fargo:2014;Homeland:2011;Behind the Candelabra:2013;Downton Abbey:2010;
+Mad Men:2007;30 Rock:2006;Band of Brothers:2001;The Sopranos:1999;The Office:2005;The West Wing:1999;
+Friends:1994;Frasier:1993;24:2001;Lost:2004"""
+
+GLOBES = """One Battle After Another:2025;Hamnet:2025;The Brutalist:2024;Emilia Perez:2024;Oppenheimer:2023;Poor Things:2023;
+The Fabelmans:2022;The Banshees of Inisherin:2022;The Power of the Dog:2021;West Side Story:2021;Nomadland:2020;
+Borat Subsequent Moviefilm:2020;1917:2019;Once Upon a Time in Hollywood:2019;Bohemian Rhapsody:2018;Green Book:2018;
+Three Billboards Outside Ebbing, Missouri:2017;Lady Bird:2017;Moonlight:2016;La La Land:2016;The Revenant:2015;
+The Martian:2015;Boyhood:2014;The Grand Budapest Hotel:2014;12 Years a Slave:2013;American Hustle:2013;Argo:2012;
+Les Miserables:2012;The Descendants:2011;The Artist:2011;The Social Network:2010;Avatar:2009;The Hangover:2009;
+Slumdog Millionaire:2008;Atonement:2007;Babel:2006;Brokeback Mountain:2005;The Aviator:2004;Sideways:2004"""
+
+BAFTA = """One Battle After Another:2025;Conclave:2024;Oppenheimer:2023;All Quiet on the Western Front:2022;
+The Power of the Dog:2021;Nomadland:2020;1917:2019;Roma:2018;Three Billboards Outside Ebbing, Missouri:2017;
+La La Land:2016;The Revenant:2015;Boyhood:2014;12 Years a Slave:2013;Argo:2012;The Artist:2011;
+The King's Speech:2010;The Hurt Locker:2008;Slumdog Millionaire:2008;Atonement:2007;The Queen:2006;
+Brokeback Mountain:2005;The Aviator:2004;The Lord of the Rings: The Return of the King:2003;The Pianist:2002;
+The Lord of the Rings: The Fellowship of the Ring:2001;Gladiator:2000;American Beauty:1999;Shakespeare in Love:1998;
+The Full Monty:1997;The English Patient:1996;Sense and Sensibility:1995;Four Weddings and a Funeral:1994;
+Schindler's List:1993;Howards End:1992;The Commitments:1991;Goodfellas:1990;Dead Poets Society:1989"""
+
+CANNES = """Fjord:2026;It Was Just an Accident:2025;Anora:2024;Anatomy of a Fall:2023;Triangle of Sadness:2022;Titane:2021;
+Parasite:2019;Shoplifters:2018;The Square:2017;I, Daniel Blake:2016;Dheepan:2015;Winter Sleep:2014;
+Blue Is the Warmest Color:2013;Amour:2012;The Tree of Life:2011;Uncle Boonmee Who Can Recall His Past Lives:2010;
+The White Ribbon:2009;The Class:2008;4 Months, 3 Weeks and 2 Days:2007;The Wind That Shakes the Barley:2006;
+L'Enfant:2005;Fahrenheit 9/11:2004;Elephant:2003;The Pianist:2002;The Son's Room:2001;Dancer in the Dark:2000;
+Rosetta:1999;Eternity and a Day:1998;Taste of Cherry:1997;Secrets & Lies:1996;Underground:1995;Pulp Fiction:1994;
+The Piano:1993;Barton Fink:1991;Wild at Heart:1990;Sex, Lies, and Videotape:1989;Paris, Texas:1984;
+Apocalypse Now:1979;Taxi Driver:1976"""
+
+VENICE = """Father Mother Sister Brother:2025;The Room Next Door:2024;Poor Things:2023;All the Beauty and the Bloodshed:2022;
+Happening:2021;Nomadland:2020;Joker:2019;Roma:2018;The Shape of Water:2017;The Woman Who Left:2016;From Afar:2015;
+A Pigeon Sat on a Branch Reflecting on Existence:2014;Sacro GRA:2013;Pieta:2012;Faust:2011;Somewhere:2010;
+Lebanon:2009;The Wrestler:2008;Lust, Caution:2007;Still Life:2006;Brokeback Mountain:2005;Vera Drake:2004;
+The Return:2003;The Magdalene Sisters:2002;Monsoon Wedding:2001;The Circle:2000;Not One Less:1999;
+Hana-bi:1997;Michael Collins:1996;Cyclo:1995;Vive L'Amour:1994;Before the Rain:1994;Short Cuts:1993;
+Three Colors: Blue:1993"""
+
+AWARDS = {"award-oscars": OSCARS, "award-emmys": EMMYS, "award-golden-globes": GLOBES,
+          "award-bafta": BAFTA, "award-cannes": CANNES, "award-venice": VENICE}
+
+def find(entry, kinds):
+    title, year = entry.strip().rsplit(":", 1)
+    for kind in kinds:
+        date = "release_date" if kind == "movie" else "first_air_date"
+        hits = [x for x in api(f"/search/{kind}", query=title)
+                if (x.get(date) or "")[:4].isdigit() and abs(int(x[date][:4]) - int(year)) <= 1]
+        if hits:
+            exact = [x for x in hits if (x.get("title") or x.get("name", "")).lower() == title.lower()]
+            return kind, (exact or hits)[0]
+    print("  niet gevonden:", title)
+
+def award(name):
+    kinds = ("tv", "movie") if name == "award-emmys" else ("movie",)
+    items = [find(e, kinds) for e in AWARDS[name].split(";") if e.strip()]
+    return combine([[i for i in items if i]])
 
 # ---------- speciale lijsten ----------
 def simple(path):
@@ -396,8 +437,8 @@ def jobs():
         yield name, lambda cfg=cfg: titles(cfg)
     for name, spec in LISTS.items():
         yield name, lambda spec=spec: combine(pop_and_best(spec))
-    for name, pattern in AWARDS.items():
-        yield name, lambda pattern=pattern: award(pattern)
+    for name in AWARDS:
+        yield name, lambda name=name: award(name)
     yield from SPECIALS.items()
 
 if __name__ == "__main__":
