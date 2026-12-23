@@ -2,54 +2,110 @@ import io, os, datetime as dt, requests
 from PIL import Image, ImageDraw
 
 KEY = os.environ["TMDB_API_KEY"]
-# network = series van de dienst; companies = eigen filmstudio('s), leeg = alleen series
+# netwerk-id's (series), filmstudio's, en of de dienst in NL gefilterd moet worden
+def S(net=(), comp=(), nl=False, prov=()):
+    return {"net": list(net), "comp": list(comp), "nl": nl, "prov": list(prov)}
+
 SERVICES = {
-    "netflix":    {"network": 213,  "companies": ["Netflix"]},
-    "prime":      {"network": 1024, "companies": ["Amazon Studios", "Amazon MGM Studios"]},
-    "disneyplus": {"network": 2739, "companies": []},
-    "appletv":    {"network": 2552, "companies": ["Apple Studios", "Apple Original Films"]},
-    "hbomax":     {"network": "49|3186", "companies": []},
+    "netflix":     S([213], ["Netflix"], True, ["Netflix"]),
+    "prime":       S([1024], ["Amazon Studios", "Amazon MGM Studios"], True, ["Amazon Prime Video"]),
+    "appletv":     S([2552], ["Apple Studios", "Apple Original Films"], True, ["Apple TV+", "Apple TV"]),
+    "hbomax":      S([49, 3186], [], True, ["HBO Max", "Max"]),
+    "skyshowtime": S([5944], [], True, ["SkyShowtime"]),
+    "viaplay":     S([1585], [], True, ["Viaplay"]),
+    "videoland":   S([1334], [], True, ["Videoland"]),
+    "disneyplus":  S([2739], [], True, ["Disney Plus", "Disney+"]),
+    "discoveryplus": S([4353], [], True, ["Discovery+", "Discovery +"]),
+    "natgeo":      S([43], ["National Geographic"], True),
+    "peacock":     S([3353], [], False, ["Peacock Premium"]),
+    "hulu":        S([453], [], False, ["Hulu"]),
+    "mgmplus":     S([6219, 922], [], False, ["MGM Plus", "MGM+"]),
+    "paramountplus": S([4330], [], False, ["Paramount Plus", "Paramount+"]),
+    "starz":       S([318], [], False, ["Starz"]),
+    "canalplus":   S([285], ["Canal+"], False, ["Canal+"]),
+    "britbox":     S([4025], [], False, ["BritBox"]),
+    "mubi":        S([], ["MUBI"], False, ["MUBI", "Mubi"]),
 }
 W, H, PW, PH, GAP = 1920, 1080, 260, 390, 14
+NL = {"watch_region": "NL", "with_watch_monetization_types": "flatrate"}
+CACHE = {}
 
-def api(path, **params):
+def get(path, **params):
     r = requests.get("https://api.themoviedb.org/3" + path,
                      params={"api_key": KEY, **params}, timeout=30)
     r.raise_for_status()
-    return r.json()["results"]
+    return r.json()
+
+def api(path, **params):
+    return get(path, **params)["results"]
 
 def company_ids(names):
-    ids = []
-    for n in names:
-        ids += [str(c["id"]) for c in api("/search/company", query=n)
-                if c["name"].lower() == n.lower()]
-    return "|".join(ids)
+    return [c["id"] for n in names for c in api("/search/company", query=n)
+            if c["name"].lower() == n.lower()]
+
+def trending():
+    """Wekelijkse TMDB-trends, een keer opgehaald en gedeeld door alle diensten."""
+    if "t" not in CACHE:
+        CACHE["t"] = [(k, get(f"/{k}/{x['id']}")) for k in ("tv", "movie")
+                      for page in range(1, 6)
+                      for x in api(f"/trending/{k}/week", page=page)]
+    return CACHE["t"]
+
+def discover(kind, pages=2, **p):
+    return [(kind, x) for page in range(1, pages + 1)
+            for x in api(f"/discover/{kind}", page=page, **p)]
+
+def mix(lists, seen, found):
+    for i in range(max(map(len, lists), default=0)):
+        for l in lists:
+            if i < len(l):
+                kind, x = l[i]
+                if x.get("poster_path") and (kind, x["id"]) not in seen:
+                    seen.add((kind, x["id"]))
+                    found.append(x["poster_path"])
+
+def originals(cfg, comp, nl):
+    today = dt.date.today().isoformat()
+    queries = []
+    if cfg["net"]:
+        queries.append(("tv", {"with_networks": "|".join(map(str, cfg["net"])),
+                               "first_air_date.lte": today}))
+    if comp:
+        queries.append(("movie", {"with_companies": "|".join(map(str, comp)),
+                                  "primary_release_date.lte": today}))
+    popular, best = [], []
+    for kind, q in queries:
+        q = {**q, **(NL if nl else {})}
+        popular += discover(kind, sort_by="popularity.desc", **q)
+        best += discover(kind, sort_by="vote_average.desc", **{"vote_count.gte": 100}, **q)
+    popular.sort(key=lambda k: -k[1].get("popularity", 0))
+    best.sort(key=lambda k: -k[1].get("vote_average", 0))
+    hot = [(k, x) for k, x in trending()
+           if (k == "tv" and {n["id"] for n in x.get("networks", [])} & set(cfg["net"]))
+           or {c["id"] for c in x.get("production_companies", [])} & set(comp)]
+    found, seen = [], set()
+    mix([hot, popular, best], seen, found)
+    return found, seen
+
+def catalogue(cfg, found, seen):
+    """Te weinig originals: aanvullen met het aanbod van de dienst."""
+    region = "NL" if cfg["nl"] else "US"
+    wanted = {n.lower() for n in cfg["prov"]}
+    for kind in ("tv", "movie"):
+        ids = [str(p["provider_id"]) for p in api(f"/watch/providers/{kind}", watch_region=region)
+               if p["provider_name"].lower() in wanted]
+        if ids:
+            mix([discover(kind, with_watch_providers="|".join(ids), watch_region=region,
+                          sort_by="popularity.desc")], seen, found)
 
 def titles(cfg):
-    """Populair onder recente releases eerst, daarna aangevuld met alle populaire."""
-    today = dt.date.today()
-    since = (today - dt.timedelta(days=270)).isoformat()
-    queries = [("tv", {"with_networks": cfg["network"]}, "first_air_date")]
-    companies = company_ids(cfg["companies"])
-    if companies:
-        queries.append(("movie", {"with_companies": companies}, "primary_release_date"))
-    found, seen = [], set()
-    for recent in (True, False):
-        lists = []
-        for kind, flt, date in queries:
-            p = {**flt, "sort_by": "popularity.desc", date + ".lte": today.isoformat()}
-            if recent:
-                # air_date: ook oudere series met een nieuw seizoen
-                p["air_date.gte" if kind == "tv" else date + ".gte"] = since
-            lists.append([(kind, x) for page in (1, 2)
-                          for x in api(f"/discover/{kind}", page=page, **p)])
-        for i in range(max(map(len, lists))):      # series en films om en om
-            for l in lists:
-                if i < len(l):
-                    kind, x = l[i]
-                    if x.get("poster_path") and (kind, x["id"]) not in seen:
-                        seen.add((kind, x["id"]))
-                        found.append(x["poster_path"])
+    comp = company_ids(cfg["comp"])
+    found, seen = originals(cfg, comp, cfg["nl"])
+    if cfg["nl"] and len(found) < 20:
+        found, seen = originals(cfg, comp, False)
+    if len(found) < 15:
+        print("  weinig originals:", len(found), "- aangevuld met aanbod")
+        catalogue(cfg, found, seen)
     return found[:45]
 
 def download(path):
