@@ -1,4 +1,4 @@
-import io, os, time, datetime as dt, requests
+import io, os, time, gzip, math, datetime as dt, requests
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image, ImageDraw
 
@@ -30,6 +30,8 @@ SERVICES = {
 W, H, PW, PH, GAP = 1920, 1080, 260, 390, 14
 NL = {"watch_region": "NL", "with_watch_monetization_types": "flatrate"}
 CACHE = {}
+
+POOL = ThreadPoolExecutor(12)
 
 def fetch(url, **kw):
     for attempt in range(4):
@@ -183,24 +185,6 @@ def params(kind, f):
         p.setdefault("without_genres", NO_TALK)
     return p
 
-def pop_and_best(spec, pages=2):
-    lists = []
-    for kind in ("movie", "tv"):
-        if spec[kind] is None:
-            continue
-        p = params(kind, spec[kind])
-        if p is None:
-            continue
-        lists.append(discover(kind, pages, sort_by="popularity.desc", **{"vote_count.gte": 10}, **p))
-        lists.append(discover(kind, pages, sort_by="vote_average.desc",
-                              **{"vote_count.gte": spec["votes"]}, **p))
-    return lists
-
-def combine(lists):
-    found = []
-    mix(lists, set(), found)
-    return found[:45]
-
 def doc(*words):
     f = {"kw": words, "with_genres": "99"}
     return F(f, f, 20)
@@ -249,7 +233,7 @@ LISTS = {
     "genre-nederlands": F(DUTCH, DUTCH, 15),
 
     "theme-true-story": K("based on true story"),
-    "theme-true-crime": K("true crime"),
+    "theme-true-crime": doc("true crime"),
     "theme-mindfuck": K("mindfuck", "mind-bending", "surrealism"),
     "theme-plot-twist": K("plot twist", "twist ending", "surprise ending"),
     "theme-serial-killer": K("serial killer"),
@@ -353,14 +337,177 @@ def find(entry, kinds):
             return kind, (exact or hits)[0]
     print("  niet gevonden:", title)
 
-def award(name):
-    kinds = ("tv", "movie") if name == "award-emmys" else ("movie",)
-    items = [find(e, kinds) for e in AWARDS[name].split(";") if e.strip()]
-    return combine([[i for i in items if i]])
+# ---------- IMDb-cijfers (gratis dataset, geen key) ----------
+IMDB = {}
 
-# ---------- speciale lijsten ----------
-def simple(path):
-    return [[(k, x) for p in (1, 2) for x in api(f"/{k}/{path}", page=p)] for k in ("movie", "tv")]
+def load_imdb():
+    try:
+        raw = fetch("https://datasets.imdbws.com/title.ratings.tsv.gz").content
+        for line in gzip.decompress(raw).decode().splitlines()[1:]:
+            tt, rating, votes = line.split("\t")
+            if int(votes) >= 500:
+                IMDB[tt] = (float(rating), int(votes))
+    except Exception as e:
+        print("IMDb niet beschikbaar, TMDB-cijfers gebruikt:", type(e).__name__)
+
+# ---------- titelinfo ----------
+ASIA = set("JP KR CN HK TW TH IN ID PH VN MY SG PK BD IR IL SA AE KZ LK NP MM KH".split())
+INFO = {}
+
+def info(item):
+    kind, x = item
+    key = (kind, x["id"])
+    if key not in INFO:
+        try:
+            d = get(f"/{kind}/{x['id']}", append_to_response="external_ids")
+        except requests.HTTPError:
+            return None
+        tt = d.get("imdb_id") or (d.get("external_ids") or {}).get("imdb_id")
+        if tt in IMDB:
+            rating, votes = IMDB[tt]
+        else:   # schatting op basis van TMDB (IMDb heeft veel meer stemmen)
+            rating, votes = d.get("vote_average", 0), d.get("vote_count", 0) * (20 if IMDB else 40)
+        genres = {g["id"] for g in d.get("genres", [])}
+        INFO[key] = dict(kind=kind, id=x["id"], poster=d.get("poster_path"), rating=rating,
+                         votes=votes, anim=16 in genres, doc=99 in genres,
+                         asia=bool(ASIA & set(d.get("origin_country") or [])))
+    return INFO[key]
+
+def infos(items):
+    """Details ophalen (parallel), zonder dubbele of titels zonder poster."""
+    unique = list({(k, x["id"]): (k, x) for k, x in items}.values())
+    return [i for i in POOL.map(info, unique) if i and i["poster"]]
+
+def famous(found):
+    """Bekendste en best beoordeelde eerst; onbekende titels alleen als er niets anders is."""
+    def key(i):
+        steps = (50000, 10000, 1000) if i["kind"] == "movie" else (20000, 5000, 500)
+        tier = next((n for n, v in enumerate(steps) if i["votes"] >= v), 3)
+        if i["rating"] < 6:
+            tier += 1
+        return tier, -(math.log10(i["votes"] + 1) + 0.6 * (i["rating"] - 6.5))
+    return sorted(found, key=key)
+
+# ---------- samenstellen: verhouding en limieten ----------
+TOTAL = 60   # aantal vakken in de muur, dus geen herhaling nodig
+
+def compose(found, movies=0.75, max_anim=1, max_asia=1):
+    used = {"anim": 0, "asia": 0}
+    limit = {"anim": max_anim, "asia": max_asia}
+    want = {"movie": round(TOTAL * movies)}
+    want["tv"] = TOTAL - want["movie"]
+    for k, other in (("movie", "tv"), ("tv", "movie")):
+        if not any(i["kind"] == k for i in found):   # soort ontbreekt helemaal
+            want[k], want[other] = 0, TOTAL
+    chosen, seen = {"movie": [], "tv": []}, set()
+    for i in found:
+        k = i["kind"]
+        flags = [f for f in used if i[f]]
+        if i["poster"] in seen or len(chosen[k]) >= want[k]:
+            continue
+        if any(limit[f] is not None and used[f] >= limit[f] for f in flags):
+            continue
+        for f in flags:
+            used[f] += 1
+        seen.add(i["poster"])
+        chosen[k].append(i)
+    for k in chosen:   # te weinig titels: herhalen, maar nooit de beperkte soorten
+        spare = [i for i in chosen[k] if not any(i[f] and limit[f] is not None for f in used)]
+        n = 0
+        while spare and len(chosen[k]) < want[k]:
+            chosen[k].append(spare[n % len(spare)])
+            n += 1
+    # films en series gelijkmatig verdelen, zodat elk deel van het beeld klopt
+    m, t, out = chosen["movie"], chosen["tv"], []
+    while m or t:
+        share = sum(i["kind"] == "movie" for i in out) / (len(out) or 1)
+        src = m if m and (not t or not out or share <= movies) else t
+        out.append(src.pop(0))
+    return [i["poster"] for i in out]
+
+# ---------- bronnen ----------
+def candidates(spec):
+    items = []
+    for kind in ("movie", "tv"):
+        if spec[kind] is None:
+            continue
+        p = params(kind, spec[kind])
+        if p is None:
+            continue
+        items += discover(kind, 4, sort_by="vote_count.desc", **p)
+        items += discover(kind, 2, sort_by="popularity.desc", **{"vote_count.gte": 10}, **p)
+    return items
+
+def make_list(name):
+    found = famous(infos(candidates(LISTS[name])))
+    rules = {}
+    if name.startswith("runtime-"):
+        rules["movies"] = 1.0
+    if name in ("miniseries", "theme-reality-tv"):
+        rules["movies"] = 0.0
+    if name == "miniseries":
+        found = [i for i in found if i["rating"] >= 7.5] or found
+    if name == "theme-true-crime":
+        found = [i for i in found if i["doc"]]
+    if name in ("genre-animation", "genre-family", "theme-christmas"):
+        rules["max_anim"] = None
+    if name == "theme-korean":
+        rules["max_asia"] = None
+    return compose(found, **rules)
+
+def blend(a, b):
+    """3 bekende, dan 2 actuele (60/40), per soort."""
+    out = []
+    for kind in ("movie", "tv"):
+        x = [i for i in a if i["kind"] == kind]
+        y = [i for i in b if i["kind"] == kind and i["id"] not in {j["id"] for j in x[:30]}]
+        while x or y:
+            out += x[:3] + y[:2]
+            x, y = x[3:], y[2:]
+    return out
+
+def service(cfg):
+    comp = company_ids(cfg["comp"])
+    today = TODAY.isoformat()
+    own = []
+    for nl in ([True, False] if cfg["nl"] else [False]):
+        extra = NL if nl else {}
+        if cfg["net"]:
+            own += discover("tv", 3, sort_by="vote_count.desc",
+                            with_networks="|".join(map(str, cfg["net"])),
+                            **{"first_air_date.lte": today}, **extra)
+        if comp:
+            own += discover("movie", 3, sort_by="vote_count.desc",
+                            with_companies="|".join(map(str, comp)),
+                            **{"primary_release_date.lte": today}, **extra)
+        if len(own) >= 40:
+            break
+    region = "NL" if cfg["nl"] else "US"
+    wanted = {n.lower() for n in cfg["prov"]}
+    offer_top, offer_hot = [], []
+    for kind in ("movie", "tv"):
+        ids = [str(p["provider_id"]) for p in api(f"/watch/providers/{kind}", watch_region=region)
+               if p["provider_name"].lower() in wanted]
+        if ids:
+            q = {"with_watch_providers": "|".join(ids), "watch_region": region}
+            offer_top += discover(kind, 3, sort_by="vote_count.desc", **q)
+            offer_hot += discover(kind, 2, sort_by="popularity.desc", **q)
+    own, top = famous(infos(own)), famous(infos(offer_top))
+    # originals eerst; aanbod vult aan als er weinig bekende originals zijn
+    known = [i for i in own if i["votes"] >= 5000]
+    first = known + [i for i in top + own if i not in known]
+    hot = infos(offer_hot)
+    hot.sort(key=lambda i: i not in own)   # populaire originals voorrang
+    return compose(blend(first, hot))
+
+def award(name):
+    kinds = ("tv",) if name == "award-emmys" else ("movie",)
+    items = [find(e, kinds) for e in AWARDS[name].split(";") if e.strip()]
+    return compose(infos([i for i in items if i]), movies=0.0 if name == "award-emmys" else 1.0)
+
+def pages(path, n=3):
+    return [(k, x) for p in range(1, n + 1) for k in ("movie", "tv")
+            for x in api(f"/{k}/{path}", page=p)]
 
 def season_between(start, end):
     """Series waarvan een (nieuw) seizoen in deze periode start."""
@@ -373,89 +520,79 @@ def season_between(start, end):
             out.append(("tv", d))
     return out
 
-def new_releases():
-    start, end = (TODAY - dt.timedelta(days=61)).isoformat(), TODAY.isoformat()
-    movies = discover("movie", 3, sort_by="popularity.desc",
-                      **{"primary_release_date.gte": start, "primary_release_date.lte": end})
-    return combine([movies, season_between(start, end)])
+def period(start, end):
+    s, e = start.isoformat(), end.isoformat()
+    movies = discover("movie", 4, sort_by="popularity.desc",
+                      **{"primary_release_date.gte": s, "primary_release_date.lte": e})
+    return compose(infos(movies + season_between(s, e)))
 
-def upcoming():
-    start = (TODAY + dt.timedelta(days=1)).isoformat()
-    end = (TODAY + dt.timedelta(days=180)).isoformat()
-    movies = discover("movie", 3, sort_by="popularity.desc",
-                      **{"primary_release_date.gte": start, "primary_release_date.lte": end})
-    return combine([movies, season_between(start, end)])
+def top_rated():
+    items = discover("movie", 15, sort_by="vote_count.desc") + discover("tv", 10, sort_by="vote_count.desc")
+    found = [i for i in infos(items + pages("top_rated", 5))
+             if i["votes"] >= (500000 if i["kind"] == "movie" else 150000)]
+    found.sort(key=lambda i: (-i["rating"], -i["votes"]))
+    return compose(found)
 
 def top10():
     """Benadering: populairste titels per dienst (TMDB heeft geen officiele top 10)."""
-    lists = []
+    per_service = []
     for cfg in SERVICES.values():
         region = "NL" if cfg["nl"] else "US"
         wanted = {n.lower() for n in cfg["prov"]}
-        per_kind = []
+        found = []
         for kind in ("movie", "tv"):
             ids = [str(p["provider_id"]) for p in api(f"/watch/providers/{kind}", watch_region=region)
                    if p["provider_name"].lower() in wanted]
             if ids:
-                per_kind.append(discover(kind, 1, with_watch_providers="|".join(ids),
-                                         watch_region=region, sort_by="popularity.desc")[:5])
-        if per_kind:
-            lists.append([x for pair in zip(*per_kind) for x in pair])
-    return combine(lists)
+                found += discover(kind, 1, with_watch_providers="|".join(ids),
+                                  watch_region=region, sort_by="popularity.desc")[:10]
+        per_service.append(found)
+    return compose(infos(interleave(per_service)))
 
-def genre_mix():
-    names = ["genre-thriller", "genre-action", "genre-comedy", "theme-true-crime",
-             "genre-documentary", "genre-mystery", "genre-biography"]
-    lists = []
-    for n in names:
-        found = []
-        sub = pop_and_best(LISTS[n], 1)
-        for i in range(max(map(len, sub), default=0)):
-            found += [l[i] for l in sub if i < len(l)]
-        lists.append(found)
-    return combine(lists)
+def interleave(lists):
+    return [l[i] for i in range(max(map(len, lists), default=0)) for l in lists if i < len(l)]
 
-def general_mix():
-    lists = [trending()] + simple("popular") + simple("top_rated")
-    for n in ("genre-animation", "genre-horror", "genre-family", "decade-1990s", "theme-korean"):
-        lists += pop_and_best(LISTS[n], 1)[:1]
-    return combine(lists)
+def mixed(names):
+    return compose(interleave([famous(infos(candidates(LISTS[n]))) for n in names]))
 
 SPECIALS = {
-    "special-genre-mix": genre_mix,
-    "special-nieuw": new_releases,
-    "special-trending": lambda: combine([[x for x in trending() if x[0] == k] for k in ("movie", "tv")]),
-    "special-populair": lambda: combine(simple("popular")),
-    "special-top-rated": lambda: combine(simple("top_rated")),
+    "special-genre-mix": lambda: mixed(["genre-thriller", "genre-action", "genre-comedy", "theme-true-crime",
+                                        "genre-documentary", "genre-mystery", "genre-biography"]),
+    "special-nieuw": lambda: period(TODAY - dt.timedelta(days=61), TODAY),
+    "special-trending": lambda: compose(infos(trending() + pages("popular", 2))),
+    "special-populair": lambda: compose(infos(pages("popular", 5))),
+    "special-top-rated": top_rated,
     "special-top10": top10,
-    "special-mix": general_mix,
-    "special-upcoming": upcoming,
+    "special-mix": lambda: mixed(["genre-action", "genre-comedy", "genre-drama", "genre-thriller",
+                                  "genre-sci-fi", "genre-family", "genre-horror", "decade-1990s",
+                                  "decade-2010s"]),
+    "special-upcoming": lambda: period(TODAY + dt.timedelta(days=1), TODAY + dt.timedelta(days=180)),
 }
 
 def jobs():
     for name, cfg in SERVICES.items():
-        yield name, lambda cfg=cfg: titles(cfg)
-    for name, spec in LISTS.items():
-        yield name, lambda spec=spec: combine(pop_and_best(spec))
+        yield name, lambda cfg=cfg: service(cfg)
+    for name in LISTS:
+        yield name, lambda name=name: make_list(name)
     for name in AWARDS:
         yield name, lambda name=name: award(name)
     yield from SPECIALS.items()
 
 if __name__ == "__main__":
     os.makedirs("backdrops", exist_ok=True)
+    load_imdb()
     failed, images = [], {}
-    with ThreadPoolExecutor(8) as pool:
-        for name, job in jobs():
-            try:
-                paths = job()
-                if not paths:
-                    raise RuntimeError("geen titels gevonden")
-                todo = [p for p in paths if p not in images]
-                images.update(zip(todo, pool.map(download, todo)))
-                render([images[p] for p in paths]).save(f"backdrops/{name}.jpg", quality=85)
-                print(name, len(paths), flush=True)
-            except Exception as e:
-                failed.append(name)
-                print(name, "mislukt:", type(e).__name__, flush=True)   # geen URL loggen (bevat de key)
+    for name, job in jobs():
+        try:
+            paths = job()
+            if not paths:
+                raise RuntimeError("geen titels gevonden")
+            todo = list(dict.fromkeys(p for p in paths if p not in images))
+            images.update(zip(todo, POOL.map(download, todo)))
+            render([images[p] for p in paths]).save(f"backdrops/{name}.jpg", quality=85)
+            print(name, len(set(paths)), flush=True)
+        except Exception as e:
+            failed.append(name)
+            print(name, "mislukt:", type(e).__name__, flush=True)   # geen URL loggen (bevat de key)
     if failed:
         raise SystemExit("Mislukt: " + ", ".join(failed))
