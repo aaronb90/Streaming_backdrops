@@ -804,48 +804,44 @@ def studio(name):
     tile.alpha_composite(logo, ((600 - logo.width) // 2, (420 - logo.height) // 2))
     return tile
 
-def render_tiles(pictures, rows, logos=False):
-    """Schuine tegels die het hele beeld vullen, elke afbeelding precies een keer."""
-    angle, gap, n = 4, 14, len(pictures)
-    a = math.radians(angle)
-    bw = math.ceil(W * math.cos(a) + H * math.sin(a))   # groot genoeg: geen lege hoeken
-    bh = math.ceil(H * math.cos(a) + W * math.sin(a))
-    layer = Image.new("RGB", (bw, bh), (10, 10, 14))
-    start, y = 0, 0
+def render_tiles(pictures, ratio):
+    """Schuine tegels die het hele beeld vullen; randen vallen deels buiten beeld."""
+    n, gap, angle = len(pictures), 14, 5
+    logos = ratio > 1
+    cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    lw, lh = int(W * cos + H * sin) + 6, int(H * cos + W * sin) + 6
+    # aantal rijen waarbij de tegels het dichtst bij hun natuurlijke vorm blijven
+    rows = min(range(1, 7), key=lambda r: abs(math.log((lw / (n / r)) / (lh / r) / ratio)))
+    layer = Image.new("RGB", (lw, lh), (10, 10, 14))
+    done = 0
     for r in range(rows):
-        count = n // rows + (r < n % rows)
-        y2 = round((r + 1) * (bh + gap) / rows)
-        for c, pic in enumerate(pictures[start:start + count]):
-            x, x2 = round(c * (bw + gap) / count), round((c + 1) * (bw + gap) / count)
-            size = (x2 - x - gap, y2 - y - gap)
-            if logos:   # achtergrond doortrekken, logo binnen beeld houden
-                # waar komt het midden van de tegel op het scherm na het draaien?
-                dx, dy = x + size[0] / 2 - bw / 2, y + size[1] / 2 - bh / 2
-                sx = W / 2 + dx * math.cos(a) + dy * math.sin(a)
-                sy = H / 2 - dx * math.sin(a) + dy * math.cos(a)
-                mx = min(max(sx, 170), W - 170) - sx   # zo ver moet het logo opschuiven
-                my = min(max(sy, 100), H - 100) - sy
-                shift_x = round(mx * math.cos(a) - my * math.sin(a))
-                shift_y = round(mx * math.sin(a) + my * math.cos(a))
-                front = pic.resize((round(pic.width * size[1] / pic.height), size[1]), Image.LANCZOS)
-                edge = front.crop((0, 0, 8, size[1])).resize(size)   # achtergrondverloop
-                fill = edge.copy()
-                fill.paste(edge, (0, shift_y))
-                if shift_y > 0:
-                    fill.paste(edge.crop((0, 0, size[0], 1)).resize((size[0], shift_y)), (0, 0))
-                elif shift_y < 0:
-                    fill.paste(edge.crop((0, size[1] - 1, size[0], size[1])).resize((size[0], -shift_y)),
-                               (0, size[1] + shift_y))
-                x0 = (size[0] - front.width) // 2 + shift_x
-                part = front.crop((20, 0, front.width - 20, size[1]))
-                fill.paste(part, (x0 + 20, shift_y))
+        count = (n * (r + 1)) // rows - (n * r) // rows
+        row = pictures[done:done + count]
+        done += count
+        y0, y1 = r * lh // rows, (r + 1) * lh // rows
+        for c, pic in enumerate(row):
+            x0, x1 = c * lw // count, (c + 1) * lw // count
+            size = (x1 - x0 - gap, y1 - y0 - gap)
+            if logos:   # logo niet bijsnijden, met ruime marge op de tegel
+                bg = pic.getpixel((0, 0))
+                tile = Image.new("RGBA", size, bg)
+                logo = pic.crop((40, 35, 460, 265))
+                logo = ImageOps.contain(logo, (int(size[0] * 0.72), int(size[1] * 0.55)), Image.LANCZOS)
+                # randtegels: logo naar het zichtbare deel schuiven
+                dx, dy = (x0 + x1 - lw) / 2, (y0 + y1 - lh) / 2
+                sx, sy = W / 2 + dx * cos + dy * sin, H / 2 - dx * sin + dy * cos
+                mx, my = logo.width / 2 + 30, logo.height / 2 + 45
+                ex, ey = min(max(sx, mx), W - mx) - sx, min(max(sy, my), H - my) - sy
+                px = (size[0] - logo.width) // 2 + round(ex * cos - ey * sin)
+                py = (size[1] - logo.height) // 2 + round(ex * sin + ey * cos)
+                tile.alpha_composite(logo, (min(max(px, 8), size[0] - logo.width - 8),
+                                            min(max(py, 8), size[1] - logo.height - 8)))
             else:
-                fill = ImageOps.fit(pic, size, Image.LANCZOS, centering=(0.5, 0.25))
-            layer.paste(fill.convert("RGB"), (x, y))
-        start, y = start + count, y2
-    layer = layer.rotate(angle, resample=Image.BICUBIC)
-    left, up = (bw - W) // 2, (bh - H) // 2
-    return layer.crop((left, up, left + W, up + H))
+                tile = ImageOps.fit(pic, size, Image.LANCZOS, centering=(0.5, 0.0 if r == 0 else 0.25))
+            layer.paste(tile.convert("RGB"), (x0 + gap // 2, y0 + gap // 2))
+    wall = layer.rotate(angle, resample=Image.BICUBIC, expand=True)
+    x, y = (wall.width - W) // 2, (wall.height - H) // 2
+    return wall.crop((x, y, x + W, y + H))
 
 def make_tiles():
     groups = {"directors": (DIRECTORS, person, 2), "actors": (ACTORS, person, 3),
