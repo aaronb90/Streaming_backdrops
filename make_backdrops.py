@@ -1,6 +1,6 @@
-import io, os, time, gzip, math, datetime as dt, requests
+import io, os, time, gzip, math, random, datetime as dt, requests
 from concurrent.futures import ThreadPoolExecutor
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 KEY = os.environ["TMDB_API_KEY"]
 # netwerk-id's (series), filmstudio's, en of de dienst in NL gefilterd moet worden
@@ -11,20 +11,21 @@ SERVICES = {
     "netflix":     S([213], ["Netflix"], True, ["Netflix"]),
     "prime":       S([1024], ["Amazon Studios", "Amazon MGM Studios"], True, ["Amazon Prime Video"]),
     "appletv":     S([2552], ["Apple Studios", "Apple Original Films"], True, ["Apple TV+", "Apple TV"]),
-    "hbomax":      S([49, 3186], [], True, ["HBO Max", "Max"]),
-    "skyshowtime": S([5944], [], True, ["SkyShowtime"]),
-    "viaplay":     S([1585], [], True, ["Viaplay"]),
-    "videoland":   S([1334], [], True, ["Videoland"]),
-    "disneyplus":  S([2739], [], True, ["Disney Plus", "Disney+"]),
-    "discoveryplus": S([4353], [], True, ["Discovery+", "Discovery +"]),
+    "hbomax":      S([49, 3186], ["HBO Films", "HBO Documentary Films", "HBO Max"], True, ["HBO Max", "Max"]),
+    "skyshowtime": S([5944, 4330, 3353], ["SkyShowtime", "Paramount+", "Peacock"], True, ["SkyShowtime"]),
+    "viaplay":     S([1585], ["Viaplay"], True, ["Viaplay"]),
+    "videoland":   S([1334], ["Videoland"], True, ["Videoland"]),
+    "disneyplus":  S([2739], ["Disney+", "Walt Disney Pictures", "Pixar", "Marvel Studios", "Lucasfilm Ltd."],
+                     True, ["Disney Plus", "Disney+"]),
+    "discoveryplus": S([4353], ["discovery+"], True, ["Discovery+", "Discovery +"]),
     "natgeo":      S([43], ["National Geographic"], True),
-    "peacock":     S([3353], [], False, ["Peacock Premium"]),
-    "hulu":        S([453], [], False, ["Hulu"]),
-    "mgmplus":     S([6219, 922], [], False, ["MGM Plus", "MGM+"]),
-    "paramountplus": S([4330], [], False, ["Paramount Plus", "Paramount+"]),
-    "starz":       S([318], [], False, ["Starz"]),
+    "peacock":     S([3353], ["Peacock"], False, ["Peacock Premium"]),
+    "hulu":        S([453], ["Hulu"], False, ["Hulu"]),
+    "mgmplus":     S([6219, 922], ["MGM+"], False, ["MGM Plus", "MGM+"]),
+    "paramountplus": S([4330], ["Paramount+"], False, ["Paramount Plus", "Paramount+"]),
+    "starz":       S([318], ["Starz"], False, ["Starz"]),
     "canalplus":   S([285], ["Canal+"], False, ["Canal+"]),
-    "britbox":     S([4025], [], False, ["BritBox"]),
+    "britbox":     S([4025, 4, 9], ["BritBox", "BBC Film"], False, ["BritBox"]),
     "mubi":        S([], ["MUBI"], False, ["MUBI", "Mubi"]),
 }
 W, H, PW, PH, GAP = 1920, 1080, 260, 390, 14
@@ -137,8 +138,8 @@ def render(posters):
     pos = lambda c, r: (c * (PW + GAP), r * (PH + GAP) - (c % 2) * PH // 2)
     cx, cy = wall.width * 0.6, wall.height * 0.42
     cells.sort(key=lambda k: (pos(*k)[0] + PW/2 - cx)**2 + (pos(*k)[1] + PH/2 - cy)**2)
-    for i, cell in enumerate(cells):
-        wall.paste(posters[i % len(posters)], pos(*cell))
+    for cell, poster in zip(cells, posters):   # elke poster hooguit een keer
+        wall.paste(poster, pos(*cell))
     wall = wall.rotate(8, resample=Image.BICUBIC, expand=True)
     x, y = (wall.width - W) // 2, (wall.height - H) // 2
     img = wall.crop((x, y, x + W, y + H))
@@ -326,6 +327,39 @@ Three Colors: Blue:1993"""
 AWARDS = {"award-oscars": OSCARS, "award-emmys": EMMYS, "award-golden-globes": GLOBES,
           "award-bafta": BAFTA, "award-cannes": CANNES, "award-venice": VENICE}
 
+MORE = {
+"award-oscars": """In the Heat of the Night:1967;Oliver!:1968;Midnight Cowboy:1969;Patton:1970;The French Connection:1971;
+The Sting:1973;One Flew Over the Cuckoo's Nest:1975;Rocky:1976;Annie Hall:1977;The Deer Hunter:1978;Kramer vs. Kramer:1979;
+Ordinary People:1980;Chariots of Fire:1981;Gandhi:1982;Terms of Endearment:1983;Out of Africa:1985;The Last Emperor:1987;
+Driving Miss Daisy:1989;Lawrence of Arabia:1962;The Sound of Music:1965;West Side Story:1961;The Apartment:1960;
+Ben-Hur:1959;On the Waterfront:1954;All About Eve:1950;Gone with the Wind:1939""",
+"award-emmys": """Six Feet Under:2001;The Wire:2002;ER:1994;NYPD Blue:1993;The Practice:1997;Ally McBeal:1997;Seinfeld:1989;
+Cheers:1982;Murphy Brown:1988;Sex and the City:1998;Everybody Loves Raymond:1996;Arrested Development:2003;Will & Grace:1998;
+The X-Files:1993;Twin Peaks:1990;Deadwood:2004;Boardwalk Empire:2010;Dexter:2006;House:2004;Damages:2007;Justified:2010;
+Ozark:2017;Killing Eve:2018;Barry:2018;Euphoria:2019;Pose:2018;Severance:2022;Andor:2022;Slow Horses:2022;The Last of Us:2023;
+The Diplomat:2023;Mare of Easttown:2021;The Night Of:2016;Sherlock:2010;Little Britain:2003;John Adams:2008""",
+"award-golden-globes": """The Godfather:1972;Chinatown:1974;Rocky:1976;Kramer vs. Kramer:1979;E.T. the Extra-Terrestrial:1982;
+Amadeus:1984;Out of Africa:1985;Platoon:1986;Born on the Fourth of July:1989;Scent of a Woman:1992;Forrest Gump:1994;
+Braveheart:1995;Titanic:1997;Saving Private Ryan:1998;Toy Story 2:1999;Almost Famous:2000;Moulin Rouge!:2001;
+The Hours:2002;Lost in Translation:2003;Walk the Line:2005;Dreamgirls:2006;Sweeney Todd: The Demon Barber of Fleet Street:2007;
+Vicky Cristina Barcelona:2008;The Kids Are All Right:2010;Rocketman:2019""",
+"award-bafta": """Lawrence of Arabia:1962;Tom Jones:1963;Dr. Strangelove:1964;My Fair Lady:1964;Midnight Cowboy:1969;
+Butch Cassidy and the Sundance Kid:1969;Cabaret:1972;Annie Hall:1977;Manhattan:1979;The Elephant Man:1980;Chariots of Fire:1981;
+Gandhi:1982;Educating Rita:1983;The Killing Fields:1984;A Room with a View:1985;Jean de Florette:1986;The Last Emperor:1987;
+The Full Monty:1997;Slumdog Millionaire:2008;The Graduate:1967;A Man for All Seasons:1966;The Apartment:1960;Ben-Hur:1959;
+The Bridge on the River Kwai:1957;Chinatown:1974;One Flew Over the Cuckoo's Nest:1975""",
+"award-cannes": """The Third Man:1949;Marty:1955;The Cranes Are Flying:1957;Black Orpheus:1959;La Dolce Vita:1960;Viridiana:1961;
+The Leopard:1963;The Umbrellas of Cherbourg:1964;A Man and a Woman:1966;Blow-Up:1966;If....:1968;MASH:1970;The Go-Between:1971;
+The Conversation:1974;Scarecrow:1973;Padre Padrone:1977;All That Jazz:1979;Kagemusha:1980;Missing:1982;The Ballad of Narayama:1983;
+The Mission:1986;Pelle the Conqueror:1987;Farewell My Concubine:1993;The Best Intentions:1992;The Child:2005""",
+"award-venice": """Rashomon:1950;Forbidden Games:1952;Ordet:1955;Aparajito:1956;The Great War:1959;General della Rovere:1959;
+Last Year at Marienbad:1961;Ivan's Childhood:1962;Red Desert:1964;Sandra:1965;The Battle of Algiers:1966;Belle de Jour:1967;
+Atlantic City:1980;Gloria:1980;The German Sisters:1981;The State of Things:1982;First Name: Carmen:1983;Vagabond:1985;
+The Green Ray:1986;Au revoir les enfants:1987;The Legend of the Holy Drinker:1988;A City of Sadness:1989;
+Rosencrantz & Guildenstern Are Dead:1990;Close to Eden:1991;The Story of Qiu Ju:1992;Keep Cool:1997;The Way We Laughed:1998;
+The Return:2003;Sacro GRA:2013""",
+}
+
 def find(entry, kinds):
     title, year = entry.strip().rsplit(":", 1)
     for kind in kinds:
@@ -353,6 +387,7 @@ def load_imdb():
 # ---------- titelinfo ----------
 ASIA = set("JP KR CN HK TW TH IN ID PH VN MY SG PK BD IR IL SA AE KZ LK NP MM KH".split())
 INFO = {}
+POSTER_ID = {}
 
 def info(item):
     kind, x = item
@@ -369,8 +404,10 @@ def info(item):
             rating, votes = d.get("vote_average", 0), d.get("vote_count", 0) * (20 if IMDB else 40)
         genres = {g["id"] for g in d.get("genres", [])}
         INFO[key] = dict(kind=kind, id=x["id"], poster=d.get("poster_path"), rating=rating,
-                         votes=votes, anim=16 in genres, doc=99 in genres,
+                         votes=votes, anim=16 in genres, doc=99 in genres, genres=genres,
+                         lead={g["id"] for g in d.get("genres", [])[:2]},
                          asia=bool(ASIA & set(d.get("origin_country") or [])))
+    POSTER_ID.setdefault(INFO[key]["poster"], key)
     return INFO[key]
 
 def infos(items):
@@ -391,42 +428,110 @@ def famous(found):
 # ---------- samenstellen: verhouding en limieten ----------
 TOTAL = 60   # aantal vakken in de muur, dus geen herhaling nodig
 
-def compose(found, movies=0.75, max_anim=1, max_asia=1):
+def compose(found, movies=0.75, max_anim=1, max_asia=1, fillers=()):
+    """60 unieke posters. Te weinig? Eerst verhouding los, dan passende aanvulling."""
     used = {"anim": 0, "asia": 0}
     limit = {"anim": max_anim, "asia": max_asia}
-    want = {"movie": round(TOTAL * movies)}
-    want["tv"] = TOTAL - want["movie"]
-    for k, other in (("movie", "tv"), ("tv", "movie")):
-        if not any(i["kind"] == k for i in found):   # soort ontbreekt helemaal
-            want[k], want[other] = 0, TOTAL
-    chosen, seen = {"movie": [], "tv": []}, set()
-    for i in found:
-        k = i["kind"]
-        flags = [f for f in used if i[f]]
-        if i["poster"] in seen or len(chosen[k]) >= want[k]:
-            continue
-        if any(limit[f] is not None and used[f] >= limit[f] for f in flags):
-            continue
-        for f in flags:
-            used[f] += 1
-        seen.add(i["poster"])
-        chosen[k].append(i)
-    for k in chosen:   # te weinig titels: herhalen, maar nooit de beperkte soorten
-        spare = [i for i in chosen[k] if not any(i[f] and limit[f] is not None for f in used)]
-        n = 0
-        while spare and len(chosen[k]) < want[k]:
-            chosen[k].append(spare[n % len(spare)])
-            n += 1
-    # films en series gelijkmatig verdelen, zodat elk deel van het beeld klopt
-    m, t, out = chosen["movie"], chosen["tv"], []
+    chosen, seen, count = [], set(), {"movie": 0, "tv": 0}
+    quota = {"movie": round(TOTAL * movies)}
+    quota["tv"] = TOTAL - quota["movie"]
+
+    def take(pool, use_quota=False, use_limits=True):
+        for i in pool:
+            if len(chosen) >= TOTAL:
+                return
+            flags = [f for f in used if i[f]]
+            if i["poster"] in seen or (use_quota and count[i["kind"]] >= quota[i["kind"]]):
+                continue
+            if use_limits and any(limit[f] is not None and used[f] >= limit[f] for f in flags):
+                continue
+            for f in flags:
+                used[f] += 1
+            seen.add(i["poster"])
+            count[i["kind"]] += 1
+            chosen.append(i)
+
+    take(found, use_quota=True)
+    take(found)
+    pools = [found]
+    for filler in fillers:
+        if len(chosen) >= TOTAL:
+            break
+        pools.append(filler())
+        take(pools[-1])
+    for pool in pools:   # allerlaatste redmiddel: limieten los, nog steeds zonder dubbele
+        take(pool, use_limits=False)
+    # films en series gelijkmatig over het beeld verdelen
+    m = [i for i in chosen if i["kind"] == "movie"]
+    t = [i for i in chosen if i["kind"] == "tv"]
+    share, out, n = len(m) / (len(chosen) or 1), [], 0
     while m or t:
-        share = sum(i["kind"] == "movie" for i in out) / (len(out) or 1)
-        src = m if m and (not t or not out or share <= movies) else t
+        src = m if m and (not t or not out or n / len(out) <= share) else t
+        n += src is m
         out.append(src.pop(0))
     return [i["poster"] for i in out]
 
+# ---------- zuivere genres ----------
+# per lijst: (genres die er eigenlijk niet bij horen, hoofdgenres)
+PURE = {
+    "genre-comedy": ({28, 27, 53, 80, 10759, 16, 14, 878, 10765}, {35}),
+    "genre-action": ({14, 16, 35, 10751, 10765}, {28, 10759}),
+    "genre-thriller": ({35, 16, 10751, 14}, {53}),
+    "genre-crime": ({35, 16, 10751, 14, 878, 10765}, {80}),
+    "genre-mystery": ({35, 16, 10751}, {9648}),
+    "genre-drama": ({28, 12, 14, 878, 27, 16, 35, 10759, 10765}, {18}),
+    "genre-romance": ({28, 12, 14, 878, 27, 53, 80, 9648, 16, 10759, 10765}, {10749}),
+    "genre-horror": ({35, 16, 10751, 28}, {27}),
+    "genre-sci-fi": ({14, 16, 10751, 35}, {878}),
+    "genre-fantasy": ({878, 27, 53}, {14}),
+    "genre-adventure": ({27, 35}, {12}),
+    "genre-war": ({35, 14, 878, 16}, {10752, 10768}),
+    "genre-historical": ({14, 878, 35, 16, 27}, {36}),
+    "genre-western": ({878, 14, 16}, {37}),
+    "genre-family": ({27, 53, 80}, {10751, 10762}),
+    "genre-music": ({27, 53, 28}, {10402}),
+    "theme-romcom": ({27, 28, 53, 14, 878}, {35, 10749}),
+    "theme-christmas": ({27, 53}, set()),
+    "theme-holiday": ({27, 53, 80}, set()),
+    "theme-summer": ({27, 53}, set()),
+    "theme-road-trip": ({27, 878}, set()),
+    "theme-spy": ({16, 35, 14}, set()),
+    "theme-serial-killer": ({35, 16, 10751}, set()),
+    "theme-whodunit": ({16, 14, 27}, set()),
+    "theme-legal-drama": ({16, 14, 878, 35}, set()),
+    "theme-mafia-gangster": ({16, 14, 10751}, set()),
+}
+# verwante lijst om mee aan te vullen als een thema te weinig titels heeft
+RELATED = {
+    "nordic-noir": "genre-crime", "biography": "genre-historical", "sports": "genre-drama",
+    "true-story": "genre-biography", "mindfuck": "genre-thriller", "plot-twist": "genre-thriller",
+    "serial-killer": "genre-thriller", "spy": "genre-thriller", "whodunit": "genre-mystery",
+    "sports-documentary": "genre-documentary", "road-trip": "genre-adventure",
+    "nature-wildlife": "genre-documentary", "time-loop": "genre-sci-fi", "legal-drama": "genre-crime",
+    "mafia-gangster": "genre-crime", "holiday": "genre-comedy", "summer": "genre-comedy",
+    "ai": "genre-sci-fi", "satire-parody": "genre-comedy", "christmas": "genre-family",
+    "superhero": "genre-action", "romcom": "genre-romance", "social-issues": "genre-drama",
+    "conspiracy": "genre-thriller", "survival": "genre-adventure", "loner": "genre-drama",
+}
+
+def purify(found, name):
+    """Zuivere titels eerst, hooguit ongeveer 10% mengvormen daartussen."""
+    if name not in PURE:
+        return found
+    wrong, lead = PURE[name]
+    out, later = [], []
+    for kind, cap, extra in (("movie", 41, 4), ("tv", 14, 1)):
+        same = [i for i in found if i["kind"] == kind]
+        pure = [i for i in same if not i["genres"] & wrong]
+        pure.sort(key=lambda i: bool(lead) and not i["lead"] & lead)
+        loose = [i for i in same if i["genres"] & wrong]
+        out += pure[:cap] + loose[:extra]
+        later += pure[cap:] + loose[extra:]
+    later.sort(key=lambda i: bool(i["genres"] & wrong))
+    return out + later
+
 # ---------- bronnen ----------
-def candidates(spec):
+def candidates(spec, depth=1):
     items = []
     for kind in ("movie", "tv"):
         if spec[kind] is None:
@@ -434,26 +539,44 @@ def candidates(spec):
         p = params(kind, spec[kind])
         if p is None:
             continue
-        items += discover(kind, 4, sort_by="vote_count.desc", **p)
-        items += discover(kind, 2, sort_by="popularity.desc", **{"vote_count.gte": 10}, **p)
+        items += discover(kind, 4 * depth, sort_by="vote_count.desc", **p)
+        items += discover(kind, 2 * depth, sort_by="popularity.desc", **{"vote_count.gte": 5}, **p)
     return items
 
+def ranked(name, depth=1):
+    found = famous(infos(candidates(LISTS[name], depth)))
+    if name == "theme-true-crime":
+        found = [i for i in found if i["doc"]]
+    return purify(found, name)
+
+def popular_now():
+    return infos(trending() + pages("popular", 10))
+
 def make_list(name):
-    found = famous(infos(candidates(LISTS[name])))
-    rules = {}
+    found = ranked(name)
+    rules, fillers = {}, [lambda: ranked(name, 3)]
+    short = name.split("-", 1)[-1]
+    related = RELATED.get(short)
     if name.startswith("runtime-"):
         rules["movies"] = 1.0
     if name in ("miniseries", "theme-reality-tv"):
         rules["movies"] = 0.0
     if name == "miniseries":
         found = [i for i in found if i["rating"] >= 7.5] or found
+        fillers = [lambda: [i for i in ranked(name, 3) if i["rating"] >= 7]]
     if name == "theme-true-crime":
-        found = [i for i in found if i["doc"]]
+        crime_docs = F({"with_genres": "99,80"}, {"with_genres": "99,80"}, 10)
+        fillers.append(lambda: famous(infos(candidates(crime_docs, 3))))
     if name in ("genre-animation", "genre-family", "theme-christmas"):
         rules["max_anim"] = None
     if name == "theme-korean":
         rules["max_asia"] = None
-    return compose(found, **rules)
+    if related:
+        fillers.append(lambda: ranked(related, 2))
+    if not (name.startswith(("decade-", "runtime-")) or name in ("miniseries", "theme-true-crime",
+            "theme-reality-tv", "theme-korean", "genre-nederlands")):
+        fillers.append(popular_now)
+    return compose(found, fillers=fillers, **rules)
 
 def blend(a, b):
     """3 bekende, dan 2 actuele (60/40), per soort."""
@@ -466,44 +589,48 @@ def blend(a, b):
             x, y = x[3:], y[2:]
     return out
 
-def service(cfg):
-    comp = company_ids(cfg["comp"])
+def service(name, cfg):
+    """Alleen originals; pas als die op zijn vult het aanbod van de dienst aan."""
+    comp = "|".join(map(str, company_ids(cfg["comp"])))
+    net = "|".join(map(str, cfg["net"]))
     today = TODAY.isoformat()
-    own = []
-    for nl in ([True, False] if cfg["nl"] else [False]):
-        extra = NL if nl else {}
-        if cfg["net"]:
-            own += discover("tv", 3, sort_by="vote_count.desc",
-                            with_networks="|".join(map(str, cfg["net"])),
-                            **{"first_air_date.lte": today}, **extra)
+
+    def originals(sort, depth):
+        out = []
+        if net:
+            out += discover("tv", depth, sort_by=sort, with_networks=net, **{"first_air_date.lte": today})
         if comp:
-            own += discover("movie", 3, sort_by="vote_count.desc",
-                            with_companies="|".join(map(str, comp)),
-                            **{"primary_release_date.lte": today}, **extra)
-        if len(own) >= 40:
-            break
-    region = "NL" if cfg["nl"] else "US"
-    wanted = {n.lower() for n in cfg["prov"]}
-    offer_top, offer_hot = [], []
-    for kind in ("movie", "tv"):
-        ids = [str(p["provider_id"]) for p in api(f"/watch/providers/{kind}", watch_region=region)
-               if p["provider_name"].lower() in wanted]
-        if ids:
-            q = {"with_watch_providers": "|".join(ids), "watch_region": region}
-            offer_top += discover(kind, 3, sort_by="vote_count.desc", **q)
-            offer_hot += discover(kind, 2, sort_by="popularity.desc", **q)
-    own, top = famous(infos(own)), famous(infos(offer_top))
-    # originals eerst; aanbod vult aan als er weinig bekende originals zijn
-    known = [i for i in own if i["votes"] >= 5000]
-    first = known + [i for i in top + own if i not in known]
-    hot = infos(offer_hot)
-    hot.sort(key=lambda i: i not in own)   # populaire originals voorrang
-    return compose(blend(first, hot))
+            out += discover("movie", depth, sort_by=sort, with_companies=comp,
+                            **{"primary_release_date.lte": today})
+        return out
+
+    def offer():
+        region = "NL" if cfg["nl"] else "US"
+        wanted = {n.lower() for n in cfg["prov"]}
+        out = []
+        for kind in ("movie", "tv"):
+            ids = [str(p["provider_id"]) for p in api(f"/watch/providers/{kind}", watch_region=region)
+                   if p["provider_name"].lower() in wanted]
+            if ids:
+                q = {"with_watch_providers": "|".join(ids), "watch_region": region}
+                out += discover(kind, 4, sort_by="vote_count.desc", **q)
+                out += discover(kind, 3, sort_by="popularity.desc", **q)
+        return famous(infos(out))
+
+    first = famous(infos(originals("vote_count.desc", 5)))
+    hot = infos(originals("popularity.desc", 4))
+    if name == "mubi":   # geen eigen aanbod van betekenis: hele catalogus telt
+        first = famous(first + [i for i in offer() if i not in first])
+    rules = {"max_anim": None} if name == "disneyplus" else {}
+    return compose(blend(first, hot), fillers=[offer], **rules)
 
 def award(name):
     kinds = ("tv",) if name == "award-emmys" else ("movie",)
-    items = [find(e, kinds) for e in AWARDS[name].split(";") if e.strip()]
-    return compose(infos([i for i in items if i]), movies=0.0 if name == "award-emmys" else 1.0)
+    def lookup(text):
+        items = [find(e, kinds) for e in text.split(";") if e.strip()]
+        return infos([i for i in items if i])
+    return compose(lookup(AWARDS[name]), movies=0.0 if name == "award-emmys" else 1.0,
+                   fillers=[lambda: lookup(MORE[name])])
 
 def pages(path, n=3):
     return [(k, x) for p in range(1, n + 1) for k in ("movie", "tv")
@@ -524,14 +651,20 @@ def period(start, end):
     s, e = start.isoformat(), end.isoformat()
     movies = discover("movie", 4, sort_by="popularity.desc",
                       **{"primary_release_date.gte": s, "primary_release_date.lte": e})
-    return compose(infos(movies + season_between(s, e)))
+    def wider():
+        a = max(TODAY + dt.timedelta(days=1), start) if start > TODAY else start - dt.timedelta(days=60)
+        b = end + dt.timedelta(days=365) if start > TODAY else end
+        return infos(discover("movie", 10, sort_by="popularity.desc",
+                     **{"primary_release_date.gte": a.isoformat(), "primary_release_date.lte": b.isoformat()}))
+    return compose(infos(movies + season_between(s, e)), fillers=[wider])
 
 def top_rated():
     items = discover("movie", 15, sort_by="vote_count.desc") + discover("tv", 10, sort_by="vote_count.desc")
     found = [i for i in infos(items + pages("top_rated", 5))
              if i["votes"] >= (500000 if i["kind"] == "movie" else 150000)]
-    found.sort(key=lambda i: (-i["rating"], -i["votes"]))
-    return compose(found)
+    best = lambda x: sorted(x, key=lambda i: (-i["rating"], -i["votes"]))
+    return compose(best(found), fillers=[
+        lambda: best(i for i in infos(items + pages("top_rated", 10)) if i["votes"] >= 100000)])
 
 def top10():
     """Benadering: populairste titels per dienst (TMDB heeft geen officiele top 10)."""
@@ -547,20 +680,20 @@ def top10():
                 found += discover(kind, 1, with_watch_providers="|".join(ids),
                                   watch_region=region, sort_by="popularity.desc")[:10]
         per_service.append(found)
-    return compose(infos(interleave(per_service)))
+    return compose(infos(interleave(per_service)), fillers=[popular_now])
 
 def interleave(lists):
     return [l[i] for i in range(max(map(len, lists), default=0)) for l in lists if i < len(l)]
 
 def mixed(names):
-    return compose(interleave([famous(infos(candidates(LISTS[n]))) for n in names]))
+    return compose(interleave([ranked(n) for n in names]), fillers=[popular_now])
 
 SPECIALS = {
     "special-genre-mix": lambda: mixed(["genre-thriller", "genre-action", "genre-comedy", "theme-true-crime",
                                         "genre-documentary", "genre-mystery", "genre-biography"]),
     "special-nieuw": lambda: period(TODAY - dt.timedelta(days=61), TODAY),
-    "special-trending": lambda: compose(infos(trending() + pages("popular", 2))),
-    "special-populair": lambda: compose(infos(pages("popular", 5))),
+    "special-trending": lambda: compose(infos(trending() + pages("popular", 2)), fillers=[popular_now]),
+    "special-populair": lambda: compose(infos(pages("popular", 5)), fillers=[popular_now]),
     "special-top-rated": top_rated,
     "special-top10": top10,
     "special-mix": lambda: mixed(["genre-action", "genre-comedy", "genre-drama", "genre-thriller",
@@ -571,12 +704,98 @@ SPECIALS = {
 
 def jobs():
     for name, cfg in SERVICES.items():
-        yield name, lambda cfg=cfg: service(cfg)
+        yield name, lambda name=name, cfg=cfg: service(name, cfg)
     for name in LISTS:
         yield name, lambda name=name: make_list(name)
     for name in AWARDS:
         yield name, lambda name=name: award(name)
     yield from SPECIALS.items()
+
+def dutch(path):
+    """Poster met Nederlandse titel, als TMDB die heeft."""
+    kind, tid = POSTER_ID[path]
+    nl = get(f"/{kind}/{tid}/images", include_image_language="nl").get("posters", [])
+    if nl:
+        return max(nl, key=lambda p: (p.get("vote_average", 0), p.get("vote_count", 0)))["file_path"]
+    return get(f"/{kind}/{tid}", language="nl-NL").get("poster_path") or path
+
+DIRECTORS = ["Christopher Nolan", "Quentin Tarantino", "Steven Spielberg", "Martin Scorsese",
+             "Paul Thomas Anderson", "David Fincher", "Stanley Kubrick", "Denis Villeneuve",
+             "Alfred Hitchcock", "Wes Anderson", "David Attenborough"]
+ACTORS = ["Leonardo DiCaprio", "Brad Pitt", "Clint Eastwood", "Tom Cruise", "Adam Sandler",
+          "Denzel Washington", "Johnny Depp", "Margot Robbie", "Seth Rogen", "Christian Bale",
+          "Morgan Freeman", "Katherine Heigl", "Matt Damon", "Angelina Jolie", "Robert De Niro",
+          "Robert Downey Jr.", "Ryan Gosling", "Ryan Reynolds", "Tom Hanks", "Will Ferrell",
+          "Jim Carrey", "Will Smith"]
+# TMDB company-id's (None = op naam zoeken)
+STUDIOS = {"20th Century Fox": 25, "Universal Pictures": 33, "Paramount Pictures": 4, "A24": 41077,
+           "Lionsgate": 1632, "New Line Cinema": 12, "Sony Pictures": 34, "Metro-Goldwyn-Mayer": 21,
+           "Warner Bros. Pictures": 174, "Canal+": None, "Walt Disney Pictures": 2, "DC Films": 128064,
+           "Marvel Studios": 420, "DreamWorks Pictures": 7, "Pixar": 3, "Studio Ghibli": 10342,
+           "Blumhouse Productions": 3172}
+
+def picture(path, size="h632"):
+    return Image.open(io.BytesIO(fetch(f"https://image.tmdb.org/t/p/{size}{path}").content)).convert("RGBA")
+
+def person(name):
+    hits = [p for p in api("/search/person", query=name) if p.get("profile_path")]
+    hits.sort(key=lambda p: (p["name"].lower() != name.lower(), -p.get("popularity", 0)))
+    return picture(hits[0]["profile_path"])
+
+def studio(name):
+    cid = STUDIOS[name]
+    if cid is None:
+        cid = next(c["id"] for c in api("/search/company", query=name)
+                   if c["name"].lower() == name.lower() and c.get("logo_path"))
+    logo = picture(get(f"/company/{cid}")["logo_path"], "w500")
+    # licht logo op donkere tegel, donker logo op witte tegel
+    px = [p for p in logo.resize((60, 60)).getdata() if p[3] > 128]
+    light = sum(sum(p[:3]) / 3 for p in px) / (len(px) or 1) > 170
+    tile = Image.new("RGBA", (500, 300), (28, 28, 36, 255) if light else (242, 242, 242, 255))
+    logo.thumbnail((420, 230), Image.LANCZOS)
+    tile.alpha_composite(logo, ((500 - logo.width) // 2, (300 - logo.height) // 2))
+    return tile
+
+def render_tiles(pictures, ratio):
+    """Schuine tegels, allemaal volledig zichtbaar en zonder herhaling."""
+    n, gap = len(pictures), 22
+    def size(rows):
+        cols = math.ceil(n / rows)
+        return min((W * 0.86 / cols) - gap, ((H * 0.80 / rows) - gap) * ratio), rows, cols
+    tw, rows, cols = max(size(r) for r in range(1, 6))
+    tw, th = int(tw), int(tw / ratio)
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    top, left = (H - rows * (th + gap)) // 2, 0
+    for r in range(rows):
+        row = pictures[left:left + n // rows + (r < n % rows)]
+        left += len(row)
+        x = (W - len(row) * (tw + gap)) // 2
+        for c, pic in enumerate(row):
+            fill = ImageOps.fit(pic, (tw, th), Image.LANCZOS, centering=(0.5, 0.3))
+            layer.paste(fill, (x + c * (tw + gap), top + r * (th + gap)))
+    layer = layer.rotate(6, resample=Image.BICUBIC)
+    wall = Image.new("RGBA", (W, H), (10, 10, 14, 255))
+    wall.alpha_composite(layer)
+    return wall.convert("RGB")
+
+def make_tiles():
+    groups = {"directors": (DIRECTORS, person, 2 / 3), "actors": (ACTORS, person, 2 / 3),
+              "studios": (list(STUDIOS), studio, 5 / 3)}
+    failed = []
+    for group, (names, load, ratio) in groups.items():
+        pictures = []
+        for n in names:
+            try:
+                pictures.append(load(n))
+            except Exception as e:
+                print("  niet gevonden:", n, type(e).__name__)
+        if not pictures:
+            failed.append(group)
+            continue
+        random.Random(f"{group}{TODAY}").shuffle(pictures)   # dagelijks andere plek
+        render_tiles(pictures, ratio).save(f"backdrops/{group}.jpg", quality=88)
+        print(group, len(pictures), flush=True)
+    return failed
 
 if __name__ == "__main__":
     os.makedirs("backdrops", exist_ok=True)
@@ -587,6 +806,8 @@ if __name__ == "__main__":
             paths = job()
             if not paths:
                 raise RuntimeError("geen titels gevonden")
+            if name == "genre-nederlands":
+                paths = [dutch(p) for p in paths]
             todo = list(dict.fromkeys(p for p in paths if p not in images))
             images.update(zip(todo, POOL.map(download, todo)))
             render([images[p] for p in paths]).save(f"backdrops/{name}.jpg", quality=85)
@@ -594,5 +815,6 @@ if __name__ == "__main__":
         except Exception as e:
             failed.append(name)
             print(name, "mislukt:", type(e).__name__, flush=True)   # geen URL loggen (bevat de key)
+    failed += make_tiles()
     if failed:
         raise SystemExit("Mislukt: " + ", ".join(failed))
