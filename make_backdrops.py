@@ -742,47 +742,116 @@ def person(name):
     hits.sort(key=lambda p: (p["name"].lower() != name.lower(), -p.get("popularity", 0)))
     return picture(hits[0]["profile_path"])
 
+# eigen huisstijl per studio: (achtergrond boven, achtergrond onder, kleur voor eenkleurig logo)
+WHITE, GOLD = (255, 255, 255), (232, 190, 90)
+STYLE = {
+    "20th Century Fox": ((45, 25, 8), (5, 3, 2), GOLD),
+    "Universal Pictures": ((20, 55, 120), (2, 6, 20), WHITE),
+    "Paramount Pictures": ((120, 180, 240), (235, 190, 170), None),
+    "A24": ((12, 12, 12), (0, 0, 0), WHITE),
+    "Lionsgate": ((125, 45, 10), (25, 5, 2), (250, 215, 150)),
+    "New Line Cinema": ((20, 20, 26), (0, 0, 0), WHITE),
+    "Sony Pictures": ((18, 18, 24), (0, 0, 0), WHITE),
+    "Metro-Goldwyn-Mayer": ((35, 22, 5), (0, 0, 0), None),
+    "Warner Bros. Pictures": ((25, 80, 170), (4, 20, 60), None),
+    "Canal+": ((10, 10, 10), (0, 0, 0), WHITE),
+    "Walt Disney Pictures": ((25, 70, 160), (6, 15, 55), WHITE),
+    "DC Films": ((0, 120, 240), (0, 60, 150), WHITE),
+    "Marvel Studios": ((30, 8, 10), (0, 0, 0), None),
+    "DreamWorks Pictures": ((20, 60, 110), (3, 12, 35), WHITE),
+    "Pixar": ((45, 110, 185), (15, 45, 95), WHITE),
+    "Studio Ghibli": ((70, 165, 215), (30, 110, 170), WHITE),
+    "Blumhouse Productions": ((30, 110, 65), (5, 35, 20), WHITE),
+}
+
+def brand_logo(logo, fg):
+    """Eenkleurig logo in de merkkleur; bij kleurenlogo's alleen zwarte tekst oplichten."""
+    px = list(logo.getdata())
+    solid = [p[:3] for p in px if p[3] > 128]
+    if fg is None or not solid:
+        mono = False
+    else:
+        mean = [sum(c) / len(solid) for c in zip(*solid)]
+        spread = sum(sum(abs(p[i] - mean[i]) for i in range(3)) for p in solid) / len(solid)
+        mono = spread < 60
+    dark = lambda p: max(p[:3]) < 90
+    if mono:
+        px = [(*fg, p[3]) for p in px]
+    elif fg is not None or STYLE_DARK:
+        px = [(*(fg or WHITE), p[3]) if dark(p) else p for p in px]
+    logo.putdata(px)
+    return logo
+
+STYLE_DARK = True
+
 def studio(name):
+    # eigen afbeelding in de repo-map "studios" gaat voor, bv. studios/Pixar.jpg
+    for ext in ("jpg", "png"):
+        if os.path.exists(f"studios/{name}.{ext}"):
+            return Image.open(f"studios/{name}.{ext}").convert("RGBA")
     cid = STUDIOS[name]
     if cid is None:
         cid = next(c["id"] for c in api("/search/company", query=name)
                    if c["name"].lower() == name.lower() and c.get("logo_path"))
     logo = picture(get(f"/company/{cid}")["logo_path"], "w500")
-    # licht logo op donkere tegel, donker logo op witte tegel
-    px = [p for p in logo.resize((60, 60)).getdata() if p[3] > 128]
-    light = sum(sum(p[:3]) / 3 for p in px) / (len(px) or 1) > 170
-    tile = Image.new("RGBA", (500, 300), (28, 28, 36, 255) if light else (242, 242, 242, 255))
-    logo.thumbnail((420, 230), Image.LANCZOS)
-    tile.alpha_composite(logo, ((500 - logo.width) // 2, (300 - logo.height) // 2))
+    top, bottom, fg = STYLE[name]
+    if name != "Paramount Pictures":
+        logo = brand_logo(logo, fg)
+    ramp = Image.linear_gradient("L").resize((600, 420))
+    tile = Image.composite(Image.new("RGBA", ramp.size, (*bottom, 255)),
+                           Image.new("RGBA", ramp.size, (*top, 255)), ramp)
+    logo = ImageOps.contain(logo, (390, 240), Image.LANCZOS)
+    tile.alpha_composite(logo, ((600 - logo.width) // 2, (420 - logo.height) // 2))
     return tile
 
-def render_tiles(pictures, ratio):
-    """Schuine tegels, allemaal volledig zichtbaar en zonder herhaling."""
-    n, gap = len(pictures), 22
-    def size(rows):
-        cols = math.ceil(n / rows)
-        return min((W * 0.86 / cols) - gap, ((H * 0.80 / rows) - gap) * ratio), rows, cols
-    tw, rows, cols = max(size(r) for r in range(1, 6))
-    tw, th = int(tw), int(tw / ratio)
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    top, left = (H - rows * (th + gap)) // 2, 0
+def render_tiles(pictures, rows, logos=False):
+    """Schuine tegels die het hele beeld vullen, elke afbeelding precies een keer."""
+    angle, gap, n = 4, 14, len(pictures)
+    a = math.radians(angle)
+    bw = math.ceil(W * math.cos(a) + H * math.sin(a))   # groot genoeg: geen lege hoeken
+    bh = math.ceil(H * math.cos(a) + W * math.sin(a))
+    layer = Image.new("RGB", (bw, bh), (10, 10, 14))
+    start, y = 0, 0
     for r in range(rows):
-        row = pictures[left:left + n // rows + (r < n % rows)]
-        left += len(row)
-        x = (W - len(row) * (tw + gap)) // 2
-        for c, pic in enumerate(row):
-            fill = ImageOps.fit(pic, (tw, th), Image.LANCZOS, centering=(0.5, 0.3))
-            layer.paste(fill, (x + c * (tw + gap), top + r * (th + gap)))
-    layer = layer.rotate(6, resample=Image.BICUBIC)
-    wall = Image.new("RGBA", (W, H), (10, 10, 14, 255))
-    wall.alpha_composite(layer)
-    return wall.convert("RGB")
+        count = n // rows + (r < n % rows)
+        y2 = round((r + 1) * (bh + gap) / rows)
+        for c, pic in enumerate(pictures[start:start + count]):
+            x, x2 = round(c * (bw + gap) / count), round((c + 1) * (bw + gap) / count)
+            size = (x2 - x - gap, y2 - y - gap)
+            if logos:   # achtergrond doortrekken, logo binnen beeld houden
+                # waar komt het midden van de tegel op het scherm na het draaien?
+                dx, dy = x + size[0] / 2 - bw / 2, y + size[1] / 2 - bh / 2
+                sx = W / 2 + dx * math.cos(a) + dy * math.sin(a)
+                sy = H / 2 - dx * math.sin(a) + dy * math.cos(a)
+                mx = min(max(sx, 170), W - 170) - sx   # zo ver moet het logo opschuiven
+                my = min(max(sy, 100), H - 100) - sy
+                shift_x = round(mx * math.cos(a) - my * math.sin(a))
+                shift_y = round(mx * math.sin(a) + my * math.cos(a))
+                front = pic.resize((round(pic.width * size[1] / pic.height), size[1]), Image.LANCZOS)
+                edge = front.crop((0, 0, 8, size[1])).resize(size)   # achtergrondverloop
+                fill = edge.copy()
+                fill.paste(edge, (0, shift_y))
+                if shift_y > 0:
+                    fill.paste(edge.crop((0, 0, size[0], 1)).resize((size[0], shift_y)), (0, 0))
+                elif shift_y < 0:
+                    fill.paste(edge.crop((0, size[1] - 1, size[0], size[1])).resize((size[0], -shift_y)),
+                               (0, size[1] + shift_y))
+                x0 = (size[0] - front.width) // 2 + shift_x
+                part = front.crop((20, 0, front.width - 20, size[1]))
+                fill.paste(part, (x0 + 20, shift_y))
+            else:
+                fill = ImageOps.fit(pic, size, Image.LANCZOS, centering=(0.5, 0.25))
+            layer.paste(fill.convert("RGB"), (x, y))
+        start, y = start + count, y2
+    layer = layer.rotate(angle, resample=Image.BICUBIC)
+    left, up = (bw - W) // 2, (bh - H) // 2
+    return layer.crop((left, up, left + W, up + H))
 
 def make_tiles():
-    groups = {"directors": (DIRECTORS, person, 2 / 3), "actors": (ACTORS, person, 2 / 3),
-              "studios": (list(STUDIOS), studio, 5 / 3)}
+    groups = {"directors": (DIRECTORS, person, 2), "actors": (ACTORS, person, 3),
+              "studios": (list(STUDIOS), studio, 4)}
     failed = []
-    for group, (names, load, ratio) in groups.items():
+    for group, (names, load, rows) in groups.items():
         pictures = []
         for n in names:
             try:
@@ -793,7 +862,7 @@ def make_tiles():
             failed.append(group)
             continue
         random.Random(f"{group}{TODAY}").shuffle(pictures)   # dagelijks andere plek
-        render_tiles(pictures, ratio).save(f"backdrops/{group}.jpg", quality=88)
+        render_tiles(pictures, rows, group == "studios").save(f"backdrops/{group}.jpg", quality=88)
         print(group, len(pictures), flush=True)
     return failed
 
