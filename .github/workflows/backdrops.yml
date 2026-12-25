@@ -36,3 +36,9 @@ jobs:
             git commit -m "update backdrops"
             git push
           fi
+      # wacht tot GitHub de nieuwe afbeeldingen overal serveert, werk dan Nuvio bij
+      - if: always()
+        run: sleep 330 && python update_nuvio.py
+        env:
+          NUVIO_EMAIL: ${{ secrets.NUVIO_EMAIL }}
+          NUVIO_PASSWORD: ${{ secrets.NUVIO_PASSWORD }}
