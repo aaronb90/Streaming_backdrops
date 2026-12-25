@@ -1,3 +1,4 @@
+from zoneinfo import ZoneInfo
 import io, os, time, gzip, math, random, datetime as dt, requests
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image, ImageDraw, ImageOps
@@ -155,6 +156,9 @@ def render(posters):
 
 # ---------- extra backdrops: populair + best beoordeeld ----------
 TODAY = dt.date.today()
+# wisselmoment: 03:30, 11:30 en 19:30 Nederlandse tijd
+_NU = dt.datetime.now(ZoneInfo("Europe/Amsterdam")) - dt.timedelta(hours=3, minutes=30)
+SLOT = f"{_NU.date()}-{_NU.hour // 8}"
 NO_TALK = "10763,10767,10766"   # nieuws, talkshows, soaps
 
 def keyword_ids(names):
@@ -558,7 +562,7 @@ def rotate(found, name, movies=0.75):
         same = [i for i in found if i["kind"] == kind]
         known = [i for i in same if i["votes"] >= minimum[kind] and i["rating"] >= 6]
         known = known[:round(size * share[kind])]
-        rng = random.Random(f"{name}{kind}{TODAY}")
+        rng = random.Random(f"{name}{kind}{SLOT}")
         total = len(known)
         keys = {i["id"]: rng.random() ** (1 / (1 - 0.75 * n / total)) for n, i in enumerate(known)}
         group += sorted(known, key=lambda i: -keys[i["id"]])
@@ -568,7 +572,7 @@ def rotate(found, name, movies=0.75):
 
 def shuffled(paths, name):
     """Zelfde posters, elke dag op een andere plek."""
-    random.Random(f"{name}{TODAY}").shuffle(paths)
+    random.Random(f"{name}{SLOT}").shuffle(paths)
     return paths
 
 def candidates(spec, depth=1):
@@ -903,7 +907,7 @@ def make_tiles():
         if not pictures:
             failed.append(group)
             continue
-        random.Random(f"{group}{TODAY}").shuffle(pictures)   # dagelijks andere plek
+        random.Random(f"{group}{SLOT}").shuffle(pictures)   # dagelijks andere plek
         render_tiles(pictures, rows, group == "studios").save(f"backdrops/{group}.jpg", quality=88)
         print(group, len(pictures), flush=True)
     return failed
@@ -919,6 +923,7 @@ if __name__ == "__main__":
                 raise RuntimeError("geen titels gevonden")
             if name == "genre-nederlands":
                 paths = [dutch(p) for p in paths]
+            paths = shuffled(list(paths), "wand-" + name)   # elk wisselmoment andere plekken
             todo = list(dict.fromkeys(p for p in paths if p not in images))
             images.update(zip(todo, POOL.map(download, todo)))
             render([images[p] for p in paths]).save(f"backdrops/{name}.jpg", quality=85)
