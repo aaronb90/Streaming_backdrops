@@ -1,7 +1,8 @@
 name: backdrops
 on:
   schedule:
-    - cron: "17 4 * * *"
+    - cron: "30 3,11,19 * * *"
+      timezone: "Europe/Amsterdam"
   workflow_dispatch:
 permissions:
   contents: write
