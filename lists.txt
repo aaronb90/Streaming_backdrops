@@ -1,0 +1,2 @@
+# Plak hier openbare TMDB-lijsten, een link per regel, bijvoorbeeld:
+# https://www.themoviedb.org/list/JOUW-LIJSTNUMMER

@@ -1,5 +1,5 @@
 from zoneinfo import ZoneInfo
-import io, os, time, gzip, math, random, datetime as dt, requests
+import io, os, re, json, time, gzip, math, random, datetime as dt, requests
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image, ImageDraw, ImageOps
 
@@ -12,11 +12,11 @@ SERVICES = {
     "netflix":     S([213], ["Netflix"], True, ["Netflix"]),
     "prime":       S([1024], ["Amazon Studios", "Amazon MGM Studios"], True, ["Amazon Prime Video"]),
     "appletv":     S([2552], ["Apple Studios", "Apple Original Films"], True, ["Apple TV+", "Apple TV"]),
-    "hbomax":      S([49, 3186], ["HBO Films", "HBO Documentary Films", "HBO Max"], True, ["HBO Max", "Max"]),
+    "hbomax":      S([49, 3186, 6783], ["HBO Films", "HBO Documentary Films", "HBO Max"], True, ["HBO Max", "Max"]),
     "skyshowtime": S([5944, 4330, 3353], ["SkyShowtime", "Paramount+", "Peacock"], True, ["SkyShowtime"]),
     "viaplay":     S([1585], ["Viaplay"], True, ["Viaplay"]),
     "videoland":   S([1334], ["Videoland"], True, ["Videoland"]),
-    "disneyplus":  S([2739], ["Disney+", "Walt Disney Pictures", "Pixar", "Marvel Studios", "Lucasfilm Ltd."],
+    "disneyplus":  S([2739], ["Disney+"],
                      True, ["Disney Plus", "Disney+"]),
     "discoveryplus": S([4353], ["discovery+"], True, ["Discovery+", "Discovery +"]),
     "natgeo":      S([43], ["National Geographic"], True),
@@ -26,7 +26,7 @@ SERVICES = {
     "paramountplus": S([4330], ["Paramount+"], False, ["Paramount Plus", "Paramount+"]),
     "starz":       S([318], ["Starz"], False, ["Starz"]),
     "canalplus":   S([285], ["Canal+"], False, ["Canal+"]),
-    "britbox":     S([4025, 4, 9], ["BritBox", "BBC Film"], False, ["BritBox"]),
+    "britbox":     S([4025], ["BritBox"], False, ["BritBox"]),
     "mubi":        S([], ["MUBI"], False, ["MUBI", "Mubi"]),
 }
 W, H, PW, PH, GAP = 1920, 1080, 260, 390, 14
@@ -132,7 +132,11 @@ def download(path):
     return Image.open(io.BytesIO(r.content)).convert("RGB").resize((PW, PH), Image.LANCZOS)
 
 def render(posters):
-    cols, rows = 10, 6
+    k = max(1.0, min(2.0, math.sqrt(45 / max(len(posters), 1))))
+    PW, PH = round(globals()["PW"] * k), round(globals()["PH"] * k)
+    if k > 1:
+        posters = [p.resize((PW, PH), Image.LANCZOS) for p in posters]
+    cols, rows = math.ceil(2740 / (PW + GAP)), math.ceil(2424 / (PH + GAP))
     wall = Image.new("RGB", (cols * (PW + GAP), rows * (PH + GAP)), (10, 10, 14))
     # populairste posters in het zichtbare midden/rechts
     cells = [(c, r) for c in range(cols) for r in range(rows)]
@@ -634,41 +638,103 @@ def blend(a, b):
             x, y = x[3:], y[2:]
     return out
 
+# ---------- streamingdiensten: alleen originals, vaste verhouding ----------
+FILM_SHARE = {"disneyplus": 0.75, "mubi": 0.8}        # overige diensten: 40% films, 60% series
+NETWORK_NAMES = {
+    "netflix": ["Netflix"], "prime": ["Prime Video", "Amazon Prime Video", "Amazon", "Amazon Freevee", "Freevee"],
+    "hbomax": ["HBO", "HBO Max"], "appletv": ["Apple TV", "Apple TV+"], "viaplay": ["Viaplay"],
+    "videoland": ["Videoland"], "skyshowtime": ["SkyShowtime", "Paramount+", "Peacock"],
+    "disneyplus": ["Disney+"], "discoveryplus": ["Discovery+"],
+    "natgeo": ["National Geographic", "Nat Geo", "Nat Geo Wild", "National Geographic Wild"],
+    "hulu": ["Hulu"], "peacock": ["Peacock"], "mgmplus": ["MGM+", "EPIX"], "paramountplus": ["Paramount+"],
+    "starz": ["Starz"], "canalplus": ["Canal+"], "britbox": ["BritBox"],
+}
+LISTING = []
+
+def network_ids(name, cfg):
+    """Vaste nummers plus netwerken met dezelfde naam uit de dagelijkse TMDB-export."""
+    if not LISTING:
+        for back in range(5):
+            day = TODAY - dt.timedelta(days=back)
+            try:
+                raw = fetch(f"https://files.tmdb.org/p/exports/tv_network_ids_{day:%m_%d_%Y}.json.gz").content
+            except requests.RequestException:
+                continue
+            LISTING.extend(json.loads(x) for x in gzip.decompress(raw).decode().splitlines() if x)
+            break
+    ids = list(cfg["net"])
+    wanted = {n.lower() for n in NETWORK_NAMES.get(name, [])}
+    countries = {"", "US", "NL", "GB"} | ({"FR"} if name == "canalplus" else set()) | (
+        {"SE", "NO", "DK", "FI"} if name in ("viaplay", "skyshowtime") else set())
+    for n in LISTING:
+        if n["name"].lower() in wanted and n["id"] not in ids:
+            if get(f"/network/{n['id']}").get("origin_country", "") in countries:
+                ids.append(n["id"])
+    return ids
+
+def on_service(cfg, kind, pages=5, **extra):
+    """Alles wat bij de dienst te streamen is (NL, anders US)."""
+    wanted = {n.lower() for n in cfg["prov"]}
+    for region in (("NL", "US") if cfg["nl"] else ("US",)):
+        ids = [str(p["provider_id"]) for p in api(f"/watch/providers/{kind}", watch_region=region)
+               if p["provider_name"].lower() in wanted]
+        if ids:
+            q = {"with_watch_providers": "|".join(ids), "watch_region": region,
+                 "with_watch_monetization_types": "flatrate", **extra}
+            return (discover(kind, pages, sort_by="popularity.desc", **q)
+                    + discover(kind, pages, sort_by="vote_count.desc", **q))
+    return []
+
+def premiered_on(item, cfg):
+    """Film zonder bioscooprelease met een digitale premiere onder de naam van de dienst."""
+    names = [n.lower().replace("+", "") for n in cfg["prov"]]
+    premiere = False
+    for country in get(f"/movie/{item[1]['id']}/release_dates")["results"]:
+        for r in country["release_dates"]:
+            if r["type"] == 3:
+                return False
+            if r["type"] in (4, 6) and any(n in (r.get("note") or "").lower() for n in names):
+                premiere = True
+    return premiere
+
 def service(name, cfg):
-    """Alleen originals; pas als die op zijn vult het aanbod van de dienst aan."""
-    comp = "|".join(map(str, company_ids(cfg["comp"])))
-    net = "|".join(map(str, cfg["net"]))
     today = TODAY.isoformat()
+    share = FILM_SHARE.get(name, 0.4)
 
-    def originals(sort, depth):
-        out = []
-        if net:
-            out += discover("tv", depth, sort_by=sort, with_networks=net, **{"first_air_date.lte": today})
-        if comp:
-            out += discover("movie", depth, sort_by=sort, with_companies=comp,
-                            **{"primary_release_date.lte": today})
-        return out
+    def ordered(items):
+        return rotate(famous(infos(items)), name, share)
 
-    def offer():
-        region = "NL" if cfg["nl"] else "US"
-        wanted = {n.lower() for n in cfg["prov"]}
-        out = []
-        for kind in ("movie", "tv"):
-            ids = [str(p["provider_id"]) for p in api(f"/watch/providers/{kind}", watch_region=region)
-                   if p["provider_name"].lower() in wanted]
-            if ids:
-                q = {"with_watch_providers": "|".join(ids), "watch_region": region}
-                out += discover(kind, 4, sort_by="vote_count.desc", **q)
-                out += discover(kind, 3, sort_by="popularity.desc", **q)
-        return famous(infos(out))
+    series, films = [], []
+    net = "|".join(map(str, network_ids(name, cfg)))
+    if net:
+        for sort in ("popularity.desc", "vote_count.desc"):
+            series += discover("tv", 6, sort_by=sort, with_networks=net, **{"first_air_date.lte": today})
+    comp = "|".join(map(str, company_ids(cfg["comp"])))
+    if comp and name != "canalplus":        # Canal+ financiert veel bioscoopfilms: alleen eigen releases
+        for sort in ("popularity.desc", "vote_count.desc"):
+            films += discover("movie", 6, sort_by=sort, with_companies=comp, **{"primary_release_date.lte": today})
+    if name == "mubi":                      # aangekochte titels tellen hier ook mee
+        films += on_service(cfg, "movie", 8)
+        series += on_service(cfg, "tv", 3)
+    elif cfg["prov"]:
+        have = {x["id"] for _, x in films}
+        extra = [i for i in on_service(cfg, "movie", 5, with_release_type=4) if i[1]["id"] not in have]
+        extra = list({i[1]["id"]: i for i in extra}.values())
+        films += [i for i, ok in zip(extra, POOL.map(lambda i: premiered_on(i, cfg), extra)) if ok]
+    films, series = ordered(films), ordered(series)
 
-    first = famous(infos(originals("vote_count.desc", 5)))
-    hot = infos(originals("popularity.desc", 4))
-    if name == "mubi":   # geen eigen aanbod van betekenis: hele catalogus telt
-        first = famous(first + [i for i in offer() if i not in first])
-    first, hot = rotate(first, name), rotate(hot, name)
-    rules = {"max_anim": None} if name == "disneyplus" else {}
-    return compose(blend(first, hot), fillers=[offer], **rules)
+    fillers, rules = [], {}
+    if name == "disneyplus":                # van de films is hoogstens de helft Walt Disney
+        ids = "|".join(map(str, company_ids(["Walt Disney Pictures", "Walt Disney Animation Studios"])))
+        have = {f["id"] for f in films}
+        walt = [i for i in ordered(on_service(cfg, "movie", 6, with_companies=ids)) if i["id"] not in have]
+        total = round(TOTAL * share)
+        half = min(len(walt), total // 2)
+        films = films[:total - half] + walt[:half] + films[total - half:]
+        fillers = [lambda: walt[half:]]
+        rules = {"max_anim": None}
+    print(f"  {name}: {len(films)} films en {len(series)} series beschikbaar", flush=True)
+    return compose(films + series, movies=share, fillers=fillers, **rules)
 
 def award(name):
     kinds = ("tv",) if name == "award-emmys" else ("movie",)
@@ -734,7 +800,82 @@ def interleave(lists):
 def mixed(names):
     return compose(interleave([ranked(n) for n in names]), fillers=[popular_now])
 
+NUVIO = "https://api.nuvio.tv"
+NUVIO_KEY = "sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN"    # publieke app-sleutel
+HISTORY_PROFILE = 1
+
+def nuvio(path, body, token=None):
+    headers = {"apikey": NUVIO_KEY, **({"Authorization": "Bearer " + token} if token else {})}
+    r = requests.post(NUVIO + path, json=body, headers=headers, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+def tmdb_id(content_id, kind):
+    parts = content_id.split(":")
+    if parts[0] == "tmdb" and len(parts) > 1:
+        return int(parts[1])
+    if parts[0].startswith("tt"):
+        hits = get(f"/find/{parts[0]}", external_source="imdb_id")[kind + "_results"]
+        return hits[0]["id"] if hits else None
+
+def recommended():
+    """Aanbevelingen op basis van wat profiel 1 keek (film 85%, serie 2 afleveringen)."""
+    token = nuvio("/auth/v1/token?grant_type=password",
+                  {"email": os.environ["NUVIO_EMAIL"], "password": os.environ["NUVIO_PASSWORD"]})["access_token"]
+    watched = nuvio("/rest/v1/rpc/sync_pull_watched_items",
+                    {"p_profile_id": HISTORY_PROFILE, "p_page": 1, "p_page_size": 1000}, token)
+    progress = nuvio("/rest/v1/rpc/sync_pull_watch_progress",
+                     {"p_profile_id": HISTORY_PROFILE, "p_limit": 500}, token)
+    rows = [(r, int(r.get("watched_at") or 0), True) for r in watched]
+    rows += [(r, int(r.get("last_watched") or 0),
+              int(r.get("position") or 0) >= 0.85 * (int(r.get("duration") or 0) or 10**12)) for r in progress]
+    done, last, started = {}, {}, set()
+    for r, when, finished in rows:
+        cid = str(r.get("content_id") or "")
+        kind = {"movie": "movie", "series": "tv", "tv": "tv"}.get(r.get("content_type"))
+        if not cid or not kind:
+            continue
+        started.add((kind, cid))
+        if finished:
+            done.setdefault((kind, cid), set()).add((r.get("season"), r.get("episode")))
+            last[kind, cid] = max(last.get((kind, cid), 0), when)
+    seeds = sorted((k for k in done if k[0] == "movie" or len(done[k]) >= 2), key=lambda k: -last[k])
+    seen = {(k, tmdb_id(c, k)) for k, c in started}
+    score, items = {}, {}
+    for n, (kind, cid) in enumerate(seeds[:25]):
+        ident = tmdb_id(cid, kind)
+        if not ident:
+            continue
+        for pos, x in enumerate(get(f"/{kind}/{ident}/recommendations")["results"]):
+            if (kind, x["id"]) not in seen:
+                items[kind, x["id"]] = (kind, x)
+                score[kind, x["id"]] = score.get((kind, x["id"]), 0) + 0.93 ** n * (1 - pos / 40)
+    best = sorted(items, key=lambda k: -score[k])
+    found = [i for i in infos([items[k] for k in best]) if i["rating"] >= 6]
+    return compose(shuffled(found[:90], "recommended"), movies=0.5, max_anim=None, max_asia=None)
+
+def public_lists():
+    """Openbare TMDB-lijsten uit lists.txt, aangevuld met populair, trending en best beoordeeld."""
+    items = []
+    if os.path.exists("lists.txt"):
+        for line in open("lists.txt", encoding="utf-8"):
+            match = re.search(r"list/(\d+)", line) if not line.startswith("#") else None
+            if not match:
+                continue
+            try:
+                data = get(f"/list/{match.group(1)}")
+                items += [(x.get("media_type", "movie"), x) for x in data.get("items", [])]
+            except requests.HTTPError:
+                print("  lijst niet gevonden:", match.group(1))
+    for path in ("/trending/movie/week", "/trending/tv/week", "/movie/popular", "/tv/popular",
+                 "/movie/top_rated", "/tv/top_rated"):
+        kind = "tv" if "tv" in path else "movie"
+        items += [(kind, x) for x in api(path)]
+    return compose(shuffled(infos(items), "public-lists"), movies=0.5)
+
 SPECIALS = {
+    "recommended": recommended,
+    "public-lists": public_lists,
     "special-genre-mix": lambda: mixed(["genre-thriller", "genre-action", "genre-comedy", "theme-true-crime",
                                         "genre-documentary", "genre-mystery", "genre-biography"]),
     "special-nieuw": lambda: period(TODAY - dt.timedelta(days=61), TODAY),
@@ -850,6 +991,20 @@ def studio(name):
     tile.alpha_composite(logo, ((600 - logo.width) // 2, (420 - logo.height) // 2))
     return tile
 
+def staggered(pictures, rows, bw, bh, gap):
+    """Kolommen die om en om verspringen; elke afbeelding precies een keer."""
+    n = len(pictures)
+    cols = max(1, n // rows)
+    start = 0
+    for c in range(cols):
+        count = n // cols + (c < n % cols)
+        x, x2 = round(c * (bw + gap) / cols), round((c + 1) * (bw + gap) / cols)
+        shift = (0.22 if c % 2 else -0.22) * (bh + gap) / count
+        edges = [0] + [round(r * (bh + gap) / count + shift) for r in range(1, count)] + [bh + gap]
+        for r, pic in enumerate(pictures[start:start + count]):
+            yield x, edges[r], (x2 - x - gap, edges[r + 1] - edges[r] - gap), pic
+        start += count
+
 def render_tiles(pictures, rows, logos=False):
     """Schuine tegels die het hele beeld vullen, elke afbeelding precies een keer."""
     angle, gap, n = 4, 14, len(pictures)
@@ -857,38 +1012,31 @@ def render_tiles(pictures, rows, logos=False):
     bw = math.ceil(W * math.cos(a) + H * math.sin(a))   # groot genoeg: geen lege hoeken
     bh = math.ceil(H * math.cos(a) + W * math.sin(a))
     layer = Image.new("RGB", (bw, bh), (10, 10, 14))
-    start, y = 0, 0
-    for r in range(rows):
-        count = n // rows + (r < n % rows)
-        y2 = round((r + 1) * (bh + gap) / rows)
-        for c, pic in enumerate(pictures[start:start + count]):
-            x, x2 = round(c * (bw + gap) / count), round((c + 1) * (bw + gap) / count)
-            size = (x2 - x - gap, y2 - y - gap)
-            if logos:   # achtergrond doortrekken, logo binnen beeld houden
-                # waar komt het midden van de tegel op het scherm na het draaien?
-                dx, dy = x + size[0] / 2 - bw / 2, y + size[1] / 2 - bh / 2
-                sx = W / 2 + dx * math.cos(a) + dy * math.sin(a)
-                sy = H / 2 - dx * math.sin(a) + dy * math.cos(a)
-                mx = min(max(sx, 170), W - 170) - sx   # zo ver moet het logo opschuiven
-                my = min(max(sy, 100), H - 100) - sy
-                shift_x = round(mx * math.cos(a) - my * math.sin(a))
-                shift_y = round(mx * math.sin(a) + my * math.cos(a))
-                front = pic.resize((round(pic.width * size[1] / pic.height), size[1]), Image.LANCZOS)
-                edge = front.crop((0, 0, 8, size[1])).resize(size)   # achtergrondverloop
-                fill = edge.copy()
-                fill.paste(edge, (0, shift_y))
-                if shift_y > 0:
-                    fill.paste(edge.crop((0, 0, size[0], 1)).resize((size[0], shift_y)), (0, 0))
-                elif shift_y < 0:
-                    fill.paste(edge.crop((0, size[1] - 1, size[0], size[1])).resize((size[0], -shift_y)),
-                               (0, size[1] + shift_y))
-                x0 = (size[0] - front.width) // 2 + shift_x
-                part = front.crop((20, 0, front.width - 20, size[1]))
-                fill.paste(part, (x0 + 20, shift_y))
-            else:
-                fill = ImageOps.fit(pic, size, Image.LANCZOS, centering=(0.5, 0.25))
-            layer.paste(fill.convert("RGB"), (x, y))
-        start, y = start + count, y2
+    for x, y, size, pic in staggered(pictures, rows, bw, bh, gap):
+        if logos:   # achtergrond doortrekken, logo binnen beeld houden
+            # waar komt het midden van de tegel op het scherm na het draaien?
+            dx, dy = x + size[0] / 2 - bw / 2, y + size[1] / 2 - bh / 2
+            sx = W / 2 + dx * math.cos(a) + dy * math.sin(a)
+            sy = H / 2 - dx * math.sin(a) + dy * math.cos(a)
+            mx = min(max(sx, 170), W - 170) - sx   # zo ver moet het logo opschuiven
+            my = min(max(sy, 100), H - 100) - sy
+            shift_x = round(mx * math.cos(a) - my * math.sin(a))
+            shift_y = round(mx * math.sin(a) + my * math.cos(a))
+            front = pic.resize((round(pic.width * size[1] / pic.height), size[1]), Image.LANCZOS)
+            edge = front.crop((0, 0, 8, size[1])).resize(size)   # achtergrondverloop
+            fill = edge.copy()
+            fill.paste(edge, (0, shift_y))
+            if shift_y > 0:
+                fill.paste(edge.crop((0, 0, size[0], 1)).resize((size[0], shift_y)), (0, 0))
+            elif shift_y < 0:
+                fill.paste(edge.crop((0, size[1] - 1, size[0], size[1])).resize((size[0], -shift_y)),
+                           (0, size[1] + shift_y))
+            x0 = (size[0] - front.width) // 2 + shift_x
+            part = front.crop((20, 0, front.width - 20, size[1]))
+            fill.paste(part, (x0 + 20, shift_y))
+        else:
+            fill = ImageOps.fit(pic, size, Image.LANCZOS, centering=(0.5, 0.2))
+        layer.paste(fill.convert("RGB"), (x, y))
     layer = layer.rotate(angle, resample=Image.BICUBIC)
     left, up = (bw - W) // 2, (bh - H) // 2
     return layer.crop((left, up, left + W, up + H))
@@ -923,7 +1071,7 @@ if __name__ == "__main__":
                 raise RuntimeError("geen titels gevonden")
             if name == "genre-nederlands":
                 paths = [dutch(p) for p in paths]
-            paths = shuffled(list(paths), "wand-" + name)   # elk wisselmoment andere plekken
+            paths = shuffled(list(dict.fromkeys(paths)), "wand-" + name)   # elk wisselmoment andere plekken
             todo = list(dict.fromkeys(p for p in paths if p not in images))
             images.update(zip(todo, POOL.map(download, todo)))
             render([images[p] for p in paths]).save(f"backdrops/{name}.jpg", quality=85)
