@@ -685,42 +685,104 @@ def on_service(cfg, kind, pages=5, **extra):
                     + discover(kind, pages, sort_by="vote_count.desc", **q))
     return []
 
-def premiered_on(item, cfg):
-    """Film zonder bioscooprelease met een digitale premiere onder de naam van de dienst."""
+# vanaf dit jaar kan een exclusieve film zonder bioscooprelease als original tellen
+SINCE = {"netflix": 2015, "prime": 2015, "hbomax": 2020, "appletv": 2019, "skyshowtime": 2022, "viaplay": 2018,
+         "videoland": 2018, "disneyplus": 2019, "discoveryplus": 2021, "hulu": 2017, "peacock": 2020,
+         "mgmplus": 2019, "paramountplus": 2021, "starz": 2018, "britbox": 2019}
+EXTRAS = re.compile(r"making[ -]of|the making|behind the scenes|featurette|\bspecial\b|concert|\btour\b|reunion|"
+                    r"\blive (at|from|in)\b|stand-?up|sneak peek|recap", re.I)
+
+def real_title(item):
+    """Geen making-ofs, specials of concertregistraties."""
+    x = item[1]
+    return not any(EXTRAS.search(str(x.get(k) or "")) for k in ("title", "name", "original_title"))
+
+def is_original(item, cfg, name):
+    """Digitale premiere bij de dienst, of alleen daar te zien zonder bioscooprelease."""
+    d = get(f"/movie/{item[1]['id']}", append_to_response="release_dates,watch/providers")
     names = [n.lower().replace("+", "") for n in cfg["prov"]]
-    premiere = False
-    for country in get(f"/movie/{item[1]['id']}/release_dates")["results"]:
+    premiere = online = False
+    for country in d["release_dates"]["results"]:
         for r in country["release_dates"]:
             if r["type"] == 3:
                 return False
-            if r["type"] in (4, 6) and any(n in (r.get("note") or "").lower() for n in names):
-                premiere = True
-    return premiere
+            if r["type"] in (4, 6):
+                online = True
+                premiere = premiere or any(n in (r.get("note") or "").lower() for n in names)
+    if name == "canalplus":                 # alleen eigen releases
+        return premiere
+    if name not in SINCE or (d.get("release_date") or "") < str(SINCE[name]):
+        return False
+    listed = False
+    for region in ("NL", "US"):
+        for p in d.get("watch/providers", {}).get("results", {}).get(region, {}).get("flatrate", []):
+            if not any(n in p["provider_name"].lower().replace("+", "") for n in names):
+                return False
+            listed = True
+    return premiere or (listed and online)
+
+def original_films(name, cfg):
+    today = TODAY.isoformat()
+    films = []
+    comp = "|".join(map(str, company_ids(cfg["comp"])))
+    if comp and name != "canalplus":
+        for sort in ("popularity.desc", "vote_count.desc", "vote_average.desc"):
+            extra = {"vote_count.gte": 100} if sort == "vote_average.desc" else {}
+            films += discover("movie", 5, sort_by=sort, with_companies=comp,
+                              **{"primary_release_date.lte": today}, **extra)
+    if cfg["prov"]:
+        have = {x["id"] for _, x in films}
+        since = SINCE.get(name, 2015)
+        extra = on_service(cfg, "movie", 12, **{"primary_release_date.gte": f"{since}-01-01",
+                                                "primary_release_date.lte": today})
+        extra = [i for i in {i[1]["id"]: i for i in extra}.values() if i[1]["id"] not in have and real_title(i)]
+        films += [i for i, ok in zip(extra, POOL.map(lambda i: is_original(i, cfg, name), extra)) if ok]
+    return films
+
+def current(items, trend):
+    """Om en om: nu trending, populair, best beoordeeld. Daarna de rest."""
+    items = list({(k, x["id"]): (k, x) for k, x in items if real_title((k, x))}.values())
+    hot = sorted((i for i in items if (i[0], i[1]["id"]) in trend), key=lambda i: trend[i[0], i[1]["id"]])
+    known = [i for i in items if i[1].get("vote_count", 0) >= 30]
+    popular = sorted(known, key=lambda i: -i[1].get("popularity", 0))
+    top = sorted((i for i in items if i[1].get("vote_count", 0) >= 200), key=lambda i: -i[1].get("vote_average", 0))
+    mixed_order = []
+    for n in range(max(len(popular), len(top), len(hot), 0)):
+        mixed_order += [l[n] for l in (hot, popular, top) if n < len(l)]
+    mixed_order += sorted(items, key=lambda i: -i[1].get("popularity", 0))
+    return list({(k, x["id"]): (k, x) for k, x in mixed_order}.values())
+
+TRENDS = {}
+def trend_order():
+    if not TRENDS:
+        for kind in ("movie", "tv"):
+            for window in ("day", "week"):
+                for page in range(1, 8):
+                    for x in api(f"/trending/{kind}/{window}", page=page):
+                        TRENDS.setdefault((kind, x["id"]), len(TRENDS))
+    return TRENDS
 
 def service(name, cfg):
     today = TODAY.isoformat()
     share = FILM_SHARE.get(name, 0.4)
 
     def ordered(items):
-        return rotate(famous(infos(items)), name, share)
+        return infos(current(items, trend_order())[:150])
 
     series, films = [], []
     net = "|".join(map(str, network_ids(name, cfg)))
     if net:
-        for sort in ("popularity.desc", "vote_count.desc"):
-            series += discover("tv", 6, sort_by=sort, with_networks=net, **{"first_air_date.lte": today})
-    comp = "|".join(map(str, company_ids(cfg["comp"])))
-    if comp and name != "canalplus":        # Canal+ financiert veel bioscoopfilms: alleen eigen releases
-        for sort in ("popularity.desc", "vote_count.desc"):
-            films += discover("movie", 6, sort_by=sort, with_companies=comp, **{"primary_release_date.lte": today})
+        for sort in ("popularity.desc", "vote_count.desc", "vote_average.desc"):
+            extra = {"vote_count.gte": 100} if sort == "vote_average.desc" else {}
+            series += discover("tv", 5, sort_by=sort, with_networks=net, **{"first_air_date.lte": today}, **extra)
     if name == "mubi":                      # aangekochte titels tellen hier ook mee
-        films += on_service(cfg, "movie", 8)
+        films = original_films(name, {**cfg, "prov": []}) + on_service(cfg, "movie", 8)
         series += on_service(cfg, "tv", 3)
-    elif cfg["prov"]:
-        have = {x["id"] for _, x in films}
-        extra = [i for i in on_service(cfg, "movie", 5, with_release_type=4) if i[1]["id"] not in have]
-        extra = list({i[1]["id"]: i for i in extra}.values())
-        films += [i for i, ok in zip(extra, POOL.map(lambda i: premiered_on(i, cfg), extra)) if ok]
+    else:
+        films = original_films(name, cfg)
+        if name == "skyshowtime":           # zusterdiensten
+            for other in ("paramountplus", "peacock"):
+                films += original_films(other, SERVICES[other])
     films, series = ordered(films), ordered(series)
 
     fillers, rules = [], {}
@@ -779,20 +841,21 @@ def top_rated():
         lambda: best(i for i in infos(items + pages("top_rated", 10)) if i["votes"] >= 100000)]), "top-rated")
 
 def top10():
-    """Benadering: populairste titels per dienst (TMDB heeft geen officiele top 10)."""
-    per_service = []
-    for cfg in SERVICES.values():
-        region = "NL" if cfg["nl"] else "US"
-        wanted = {n.lower() for n in cfg["prov"]}
-        found = []
-        for kind in ("movie", "tv"):
-            ids = [str(p["provider_id"]) for p in api(f"/watch/providers/{kind}", watch_region=region)
-                   if p["provider_name"].lower() in wanted]
-            if ids:
-                found += discover(kind, 1, with_watch_providers="|".join(ids),
-                                  watch_region=region, sort_by="popularity.desc")[:10]
-        per_service.append(found)
-    return compose(infos(interleave(per_service)), fillers=[popular_now])
+    """Nu trending en te streamen bij een van de diensten, gemixt."""
+    wanted = {n.lower() for c in SERVICES.values() for n in c["prov"]}
+    order = trend_order()
+    keys = sorted(order, key=order.get)
+
+    def streaming(key):
+        where = get(f"/{key[0]}/{key[1]}/watch/providers")["results"]
+        return any(p["provider_name"].lower() in wanted
+                   for region in ("NL", "US") for p in where.get(region, {}).get("flatrate", []))
+
+    ok = [k for k, good in zip(keys, POOL.map(streaming, keys)) if good]
+    found = [(k, get(f"/{k}/{ident}")) for k, ident in ok[:120]]
+    for _, x in found:
+        x.setdefault("genre_ids", [g["id"] for g in x.get("genres", [])])
+    return compose(infos(found), movies=0.5, fillers=[popular_now])
 
 def interleave(lists):
     return [l[i] for i in range(max(map(len, lists), default=0)) for l in lists if i < len(l)]
@@ -802,7 +865,7 @@ def mixed(names):
 
 NUVIO = "https://api.nuvio.tv"
 NUVIO_KEY = "sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN"    # publieke app-sleutel
-HISTORY_PROFILE = 1
+PROFILES = (1, 2)
 
 def nuvio(path, body, token=None):
     headers = {"apikey": NUVIO_KEY, **({"Authorization": "Bearer " + token} if token else {})}
@@ -818,14 +881,14 @@ def tmdb_id(content_id, kind):
         hits = get(f"/find/{parts[0]}", external_source="imdb_id")[kind + "_results"]
         return hits[0]["id"] if hits else None
 
-def recommended():
-    """Aanbevelingen op basis van wat profiel 1 keek (film 85%, serie 2 afleveringen)."""
+def recommended(profile):
+    """Aanbevelingen op basis van wat dit profiel keek (film 85%, serie 2 afleveringen)."""
     token = nuvio("/auth/v1/token?grant_type=password",
                   {"email": os.environ["NUVIO_EMAIL"], "password": os.environ["NUVIO_PASSWORD"]})["access_token"]
     watched = nuvio("/rest/v1/rpc/sync_pull_watched_items",
-                    {"p_profile_id": HISTORY_PROFILE, "p_page": 1, "p_page_size": 1000}, token)
+                    {"p_profile_id": profile, "p_page": 1, "p_page_size": 1000}, token)
     progress = nuvio("/rest/v1/rpc/sync_pull_watch_progress",
-                     {"p_profile_id": HISTORY_PROFILE, "p_limit": 500}, token)
+                     {"p_profile_id": profile, "p_limit": 500}, token)
     rows = [(r, int(r.get("watched_at") or 0), True) for r in watched]
     rows += [(r, int(r.get("last_watched") or 0),
               int(r.get("position") or 0) >= 0.85 * (int(r.get("duration") or 0) or 10**12)) for r in progress]
@@ -852,7 +915,8 @@ def recommended():
                 score[kind, x["id"]] = score.get((kind, x["id"]), 0) + 0.93 ** n * (1 - pos / 40)
     best = sorted(items, key=lambda k: -score[k])
     found = [i for i in infos([items[k] for k in best]) if i["rating"] >= 6]
-    return compose(shuffled(found[:90], "recommended"), movies=0.5, max_anim=None, max_asia=None)
+    return compose(shuffled(found[:90], f"recommended-{profile}"), movies=0.5, max_anim=None, max_asia=None,
+                   fillers=[popular_now])
 
 def public_lists():
     """Openbare TMDB-lijsten uit lists.txt, aangevuld met populair, trending en best beoordeeld."""
@@ -874,7 +938,8 @@ def public_lists():
     return compose(shuffled(infos(items), "public-lists"), movies=0.5)
 
 SPECIALS = {
-    "recommended": recommended,
+    "recommended-p1": lambda: recommended(PROFILES[0]),
+    "recommended-p2": lambda: recommended(PROFILES[1]),
     "public-lists": public_lists,
     "special-genre-mix": lambda: mixed(["genre-thriller", "genre-action", "genre-comedy", "theme-true-crime",
                                         "genre-documentary", "genre-mystery", "genre-biography"]),
@@ -971,6 +1036,18 @@ def brand_logo(logo, fg):
 
 STYLE_DARK = True
 
+def white_on_black(logo):
+    mask = logo.getchannel("A")
+    if sum(mask.histogram()[129:]) > 0.6 * logo.width * logo.height:     # logo in een gevuld vlak
+        grey = logo.convert("L")
+        base = max(range(256), key=grey.histogram().__getitem__)
+        mask = grey.point(lambda v: 255 if abs(v - base) > 90 else 0)
+    mask = mask.crop(mask.getbbox())
+    mask = ImageOps.contain(mask, (420, 240), Image.LANCZOS)
+    tile = Image.new("RGBA", (600, 420), (0, 0, 0, 255))
+    tile.paste((255, 255, 255, 255), ((600 - mask.width) // 2, (420 - mask.height) // 2), mask)
+    return tile
+
 def studio(name):
     # eigen afbeelding in de repo-map "studios" gaat voor, bv. studios/Pixar.jpg
     for ext in ("jpg", "png"):
@@ -981,6 +1058,8 @@ def studio(name):
         cid = next(c["id"] for c in api("/search/company", query=name)
                    if c["name"].lower() == name.lower() and c.get("logo_path"))
     logo = picture(get(f"/company/{cid}")["logo_path"], "w500")
+    if name == "Canal+":
+        return white_on_black(logo)
     top, bottom, fg = STYLE[name]
     if name != "Paramount Pictures":
         logo = brand_logo(logo, fg)
