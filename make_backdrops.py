@@ -35,6 +35,26 @@ CACHE = {}
 
 POOL = ThreadPoolExecutor(12)
 
+# aanvullende studio- en aanbiedernamen zoals TMDB ze gebruikt
+EXTRA_NAMES = {
+    "netflix": (["Netflix Studios", "Netflix Animation"], []),
+    "prime": (["Prime Video", "Amazon Prime Video"], []),
+    "hbomax": (["HBO", "Max Original Films"], []),
+    "appletv": (["Apple TV+"], []),
+    "viaplay": (["Viaplay Studios", "Viaplay Group"], []),
+    "natgeo": (["National Geographic Documentary Films", "National Geographic Films",
+                "National Geographic Studios"], []),
+    "hulu": (["Hulu Originals", "Hulu Documentary Films"], []),
+    "peacock": (["Peacock Original Films"], ["Peacock Premium Plus"]),
+    "mgmplus": (["MGM+ Studios", "EPIX", "EPIX Studios"], []),
+    "paramountplus": (["Paramount+ Original Movies"], ["Paramount Plus Premium", "Paramount Plus Essential"]),
+    "starz": (["Starz Originals"], []),
+    "britbox": (["BritBox Originals"], []),
+}
+for _name, (_comp, _prov) in EXTRA_NAMES.items():
+    SERVICES[_name]["comp"] = list(SERVICES[_name]["comp"]) + _comp
+    SERVICES[_name]["prov"] = list(SERVICES[_name]["prov"]) + _prov
+
 def fetch(url, **kw):
     for attempt in range(4):
         try:
@@ -673,17 +693,18 @@ def network_ids(name, cfg):
     return ids
 
 def on_service(cfg, kind, pages=5, **extra):
-    """Alles wat bij de dienst te streamen is (NL, anders US)."""
+    """Alles wat bij de dienst te streamen is: in NL en in de VS samen."""
     wanted = {n.lower() for n in cfg["prov"]}
+    found = []
     for region in (("NL", "US") if cfg["nl"] else ("US",)):
         ids = [str(p["provider_id"]) for p in api(f"/watch/providers/{kind}", watch_region=region)
                if p["provider_name"].lower() in wanted]
         if ids:
             q = {"with_watch_providers": "|".join(ids), "watch_region": region,
                  "with_watch_monetization_types": "flatrate", **extra}
-            return (discover(kind, pages, sort_by="popularity.desc", **q)
-                    + discover(kind, pages, sort_by="vote_count.desc", **q))
-    return []
+            found += (discover(kind, pages, sort_by="popularity.desc", **q)
+                      + discover(kind, pages, sort_by="vote_count.desc", **q))
+    return list({i[1]["id"]: i for i in found}.values())
 
 # vanaf dit jaar kan een exclusieve film zonder bioscooprelease als original tellen
 SINCE = {"netflix": 2015, "prime": 2015, "hbomax": 2020, "appletv": 2019, "skyshowtime": 2022, "viaplay": 2018,
@@ -714,11 +735,14 @@ def is_original(item, cfg, name):
     if name not in SINCE or (d.get("release_date") or "") < str(SINCE[name]):
         return False
     listed = False
-    for region in ("NL", "US"):
-        for p in d.get("watch/providers", {}).get("results", {}).get(region, {}).get("flatrate", []):
-            if not any(n in p["provider_name"].lower().replace("+", "") for n in names):
+    for region in ("US", "NL"):             # de VS is leidend; NL alleen als de dienst het in de VS niet heeft
+        offers = d.get("watch/providers", {}).get("results", {}).get(region, {}).get("flatrate", [])
+        own = [any(n in p["provider_name"].lower().replace("+", "") for n in names) for p in offers]
+        if any(own):
+            if not all(own):
                 return False
             listed = True
+            break
     return premiere or (listed and online)
 
 def original_films(name, cfg):
@@ -783,11 +807,17 @@ def service(name, cfg):
         if name == "skyshowtime":           # zusterdiensten
             for other in ("paramountplus", "peacock"):
                 films += original_films(other, SERVICES[other])
+    if name == "britbox":                   # BBC-aanbod dat echt op BritBox staat
+        bbc = "|".join(map(str, company_ids(["BBC Film", "BBC Studios"])))
+        if bbc:
+            films += on_service(cfg, "movie", 5, with_companies=bbc)
+        series += on_service(cfg, "tv", 5, with_networks="4|9")
     films, series = ordered(films), ordered(series)
 
     fillers, rules = [], {}
     if name == "disneyplus":                # van de films is hoogstens de helft Walt Disney
-        ids = "|".join(map(str, company_ids(["Walt Disney Pictures", "Walt Disney Animation Studios"])))
+        ids = "|".join(map(str, company_ids(["Walt Disney Pictures", "Walt Disney Animation Studios", "Pixar",
+                                             "Marvel Studios", "Lucasfilm Ltd."])))
         have = {f["id"] for f in films}
         walt = [i for i in ordered(on_service(cfg, "movie", 6, with_companies=ids)) if i["id"] not in have]
         total = round(TOTAL * share)
@@ -937,6 +967,37 @@ def public_lists():
         items += [(kind, x) for x in api(path)]
     return compose(shuffled(infos(items), "public-lists"), movies=0.5)
 
+WEEKLY = re.compile(r"\bwwe\b|\baew\b|wrestling|smackdown|\bnxt\b|\btna\b|tonight show|late (night|show)", re.I)
+SKIP_TV = "10763,10764,10766,10767"      # nieuws, reality, soap, talkshow
+
+def scripted(x):
+    """Geen worstel-, talk- of doorlopende wekelijkse shows."""
+    genres = {g["id"] for g in x.get("genres", [])} | set(x.get("genre_ids", []))
+    if genres & {10763, 10764, 10766, 10767} or WEEKLY.search(f"{x.get('name')} {x.get('original_name')}"):
+        return False
+    return x.get("number_of_episodes", 0) <= 300 and all(
+        y.get("episode_count", 0) <= 30 for y in x.get("seasons", []) if y.get("season_number", 0) > 0)
+
+def upcoming():
+    """60% films, 40% series; echt nieuwe titels gaan voor nieuwe seizoenen."""
+    start, end = TODAY + dt.timedelta(days=1), TODAY + dt.timedelta(days=180)
+    s, e = start.isoformat(), end.isoformat()
+
+    def films(last, pages):
+        return discover("movie", pages, sort_by="popularity.desc",
+                        **{"primary_release_date.gte": s, "primary_release_date.lte": last})
+
+    def new_series(last, pages):
+        found = discover("tv", pages, sort_by="popularity.desc", without_genres=SKIP_TV,
+                         **{"first_air_date.gte": s, "first_air_date.lte": last})
+        return [i for i in found if scripted(i[1])]
+
+    returning = [i for i in season_between(s, e) if scripted(i[1])
+                 and (i[1].get("first_air_date") or "") < s]
+    later = (TODAY + dt.timedelta(days=365)).isoformat()
+    return compose(infos(films(e, 5) + new_series(e, 5)) + infos(returning), movies=0.6,
+                   fillers=[lambda: infos(films(later, 10) + new_series(later, 8))])
+
 SPECIALS = {
     "recommended-p1": lambda: recommended(PROFILES[0]),
     "recommended-p2": lambda: recommended(PROFILES[1]),
@@ -951,7 +1012,7 @@ SPECIALS = {
     "special-mix": lambda: mixed(["genre-action", "genre-comedy", "genre-drama", "genre-thriller",
                                   "genre-sci-fi", "genre-family", "genre-horror", "decade-1990s",
                                   "decade-2010s"]),
-    "special-upcoming": lambda: period(TODAY + dt.timedelta(days=1), TODAY + dt.timedelta(days=180)),
+    "special-upcoming": upcoming,
 }
 
 def jobs():
